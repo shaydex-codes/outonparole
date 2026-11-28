@@ -9,6 +9,18 @@ Needs clang, python3 + numpy, raylib source in `raw/raylib` and the model/sound 
     make         # dev build (mac)
     make dist    # release builds -> dist/
 
+### macOS from a fresh clone
+
+    brew install raylib ffmpeg-full
+    python3 -m pip install --user numpy   # or, if python3 is Homebrew's: brew install numpy
+    make
+    ./outonparole
+
+`ffmpeg-full` is needed because Homebrew's plain `ffmpeg` has no libvorbis encoder. On the first run `make`
+clones the raylib source matching the Homebrew version into `raw/raylib`. Without the model packs in `raw/`
+(and Blender), `tools/pack_placeholder.py` builds simple box models instead, so the game builds and runs
+with placeholder cars, people, guns and helicopter. `make deps` lists anything that is missing.
+
 ## controls
 
 WASD move / drive, mouse aim, LMB shoot, F get in/out, shift sprint, space jump / handbrake,
