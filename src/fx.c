@@ -207,8 +207,8 @@ static void sparks(Vector3 p, Vector3 dir, int n)
         Part *q = spawn(SP_SPARK, FX_SPARK);
         q->p = p;
         q->v = Vector3Scale(spread(dir, 0.7f), frand(3, 11));
-        q->life = q->max = frand(0.25f, 0.7f);
-        q->s0 = frand(0.05f, 0.1f); q->s1 = 0.02f;
+        q->life = q->max = frand(0.16f, 0.39f);
+        q->s0 = frand(0.026f, 0.065f); q->s1 = 0.009f;
         q->grav = 9; q->drag = 0.6f;
         q->c0 = (Vector4){ 5, 2.6f, 0.9f, 1 }; q->c1 = (Vector4){ 2, 0.4f, 0.05f, 0 };
         q->add = q->streak = q->bounce = true;
@@ -455,6 +455,16 @@ static void quad(Vector3 a, Vector3 b, Vector3 c, Vector3 d, int sprite, Vector4
     vtx(a, u0, v0 + w, col); vtx(c, u0 + w, v0, col); vtx(d, u0, v0, col);
 }
 
+void fx_lamp_glow(Vector3 p, Vector3 rgb, float radius, float intensity)
+{
+    if (intensity < .005f) return;
+    Vector3 r = Vector3Scale(r_cam_right, radius);
+    Vector3 u = Vector3Scale(r_cam_up, radius);
+    quad(Vector3Subtract(Vector3Subtract(p, r), u), Vector3Subtract(Vector3Add(p, r), u),
+         Vector3Add(Vector3Add(p, r), u), Vector3Add(Vector3Subtract(p, r), u),
+         SP_CORE, (Vector4){rgb.x, rgb.y, rgb.z, intensity});
+}
+
 static void flush(bool additive, float *tint)
 {
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
@@ -476,6 +486,9 @@ static void draw_parts(bool additive)
     for (int i = 0; i < MAX_PART; i++) {
         Part *q = &parts[i];
         if (q->life <= 0 || q->add != additive) continue;
+        if (render_quality < 2 && (q->kind == FX_SMOKE || q->kind == FX_DUST) &&
+            (i % (render_quality ? 3 : 2) == 0 ||
+             Vector3DistanceSqr(q->p, cam.position) > (render_quality ? 160*160 : 85*85))) continue;
         float t = 1 - q->life / q->max;
         float s = Lerp(q->s0, q->s1, t);
         Vector4 c = col_at(q, t);
@@ -578,6 +591,22 @@ void fx_draw(int pass)
     if (nvb) flush(false, tint);
     draw_parts(true);
     draw_tracers();
+    if (r_night > .02f) {
+        int n;
+        const Vector4 *lamps = render_lamps(&n);
+        for (int i = 0; i < n; i++) {
+            // Lamp positions used by the lighting shader are 30 cm below the
+            // housing origin. The lens is 10.5 cm below that origin.
+            float lens = lamps[i].y + .195f;
+            float below = lens - cam.position.y;
+            if (below <= 0) continue;
+            const float radius = .40f;
+            fx_lamp_glow((Vector3){lamps[i].x, lens - radius - .02f, lamps[i].z},
+                         (Vector3){1, .53f, .16f}, radius,
+                         lamps[i].w * r_night * .52f * sstep(0, 1.4f, below));
+        }
+    }
+    world_signal_glows(cam.position);
     if (nvb) flush(true, tint);
     glBindVertexArray(0);
 }

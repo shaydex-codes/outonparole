@@ -1,4 +1,5 @@
 #include "city.h"
+#include "multi.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,8 @@ static const float gear_frac[5] = { 0.22f, 0.40f, 0.58f, 0.78f, 1.02f };
 // per-car state that doesn't need to be in the shared struct
 typedef struct {
     float steer_s;               // eased steering input, +1 is right
+    float wheel_steer;
+    float brake_s, stop_s, body_pitch, body_roll, pitch_input, roll_input;
     float spin_w[4];
     float prev_c[4];
     float slip[4];
@@ -167,12 +170,15 @@ static int random_model(void)
 int car_spawn(int model, Vector3 p, float yaw, int ai)
 {
     int id = -1;
-    for (int i = 0; i < MAX_CARS; i++) if (!cars[i].used) { id = i; break; }
+    for (int i = multi_guest ? ROAD_CARS : 0; i < (multi_guest ? PEER_CARS : ROAD_CARS); i++)
+        if (!cars[i].used) { id = i; break; }
     if (id < 0 || model < 0 || model >= CAR_MODELS) return -1;
     Car *c = &cars[id];
     memset(c, 0, sizeof *c);
     memset(&ex[id], 0, sizeof ex[id]);
     c->used = true;
+    static uint32_t serial;
+    c->serial = ++serial;
     c->model = model;
     c->ai = ai;
     c->driver = -1;
@@ -196,7 +202,10 @@ void car_remove(int ci)
 {
     if (ci < 0 || ci >= MAX_CARS || !cars[ci].used) return;
     Car *c = &cars[ci];
-    if (c->driver == PLAYER) peds[PLAYER].car = -1;
+    if (c->driver == PLAYER) {
+        peds[PLAYER].car = -1;
+        peds[PLAYER].state = PS_IDLE;
+    }
     else if (c->driver >= 0 && peds[c->driver].used && peds[c->driver].car == ci) ped_remove(c->driver);
     for (int w = 0; w < 4; w++) fx_skid(ci * 4 + w, c->pos, 0.2f, false);
     c->used = false;
@@ -207,7 +216,7 @@ int car_near(Vector3 p, float r)
     int best = -1;
     float bd = r * r;
     for (int i = 0; i < MAX_CARS; i++) {
-        if (!cars[i].used) continue;
+        if (!cars[i].used || cars[i].ai >= AI_NET) continue;
         float d = Vector3DistanceSqr(cars[i].pos, p);
         if (d < bd) { bd = d; best = i; }
     }
@@ -300,7 +309,7 @@ static void explode_car(int ci)
 
 void car_damage(int ci, float dmg, Vector3 at, int attacker)
 {
-    if (ci < 0 || ci >= MAX_CARS || !cars[ci].used || dmg <= 0) return;
+    if (ci < 0 || ci >= MAX_CARS || !cars[ci].used || cars[ci].ai >= AI_NET || dmg <= 0) return;
     Car *c = &cars[ci];
     if (attacker >= 0) ex[ci].attacker = attacker;
     ex[ci].asleep = false;
@@ -352,7 +361,7 @@ static float lock_of(const Car *c, float v)
     float wb = fabsf(m->wheel_pos[0].z - m->wheel_pos[2].z);
     // a slide shouldn't bring back parking-speed steering lock
     float speed2 = dot2(c->vel, c->vel);
-    return atanf(wb / (3.75f + speed2 / (0.93f * G * tune[c->model].grip)));
+    return fminf(0.88f, atanf(wb / (1.95f + speed2 / (1.02f * G * fmaxf(1.08f, tune[c->model].grip)))));
 }
 
 static float curve(float x) { return sinf(1.5f * atanf(1.8f * x)); }
@@ -403,13 +412,21 @@ static void step_car(int ci, float dt)
     float thr = clampf(c->throttle, 0, 1), brk = clampf(c->brake, 0, 1);
     if (x->water || c->ai == AI_WRECK) thr = brk = 0;
     float power = c->health < 150 ? 0.5f : c->health < 400 ? 0.8f : 1;
+    float shift_speed = player ? 0.25f : 0.6f;
+    if (player) {
+        x->brake_s += (brk - x->brake_s) * fminf(1, (brk > x->brake_s ? 19 : 28) * dt);
+        if (brk < 0.05f) x->stop_s = 0;
+        else if (speed > 0.55f && vlong_body > 0) x->stop_s = 0.16f;
+        else x->stop_s = fmaxf(0, x->stop_s - dt);
+    }
     bool reverse = false;
-    if (brk > 0.05f && thr < 0.05f && vlong_body < 0.6f && !c->handbrake && !x->no_rev) reverse = true;
+    if (brk > 0.05f && thr < 0.05f && vlong_body < shift_speed && !c->handbrake && !x->no_rev && x->stop_s <= 0)
+        reverse = true;
     float steer_in = clampf(c->steer, -1, 1);
     if (player) {
-        steer_in *= 0.5f + 0.5f * fabsf(steer_in);
+        steer_in *= 0.66f + 0.34f * fabsf(steer_in);
         float fast = clampf((speed - 5) / 25, 0, 1);
-        float rate = steer_in == 0 ? 12 - 3 * fast : 17 - 8 * fast;
+        float rate = steer_in == 0 ? 21 - 8 * fast : 26 - 16 * fast;
         x->steer_s += (steer_in - x->steer_s) * fminf(rate * dt, 1);
     } else {
         bool turning_in = fabsf(steer_in) > fabsf(x->steer_s) || steer_in * x->steer_s < 0;
@@ -417,33 +434,44 @@ static void step_car(int ci, float dt)
         x->steer_s += clampf(steer_in - x->steer_s, -step, step);
     }
     Vector3 right = qrot(q, V(1, 0, 0));
-    float side_speed = Vector3DotProduct(c->vel, right);
+    float side_speed = dot2(c->vel, left_h(norm2(fwd)));
     float slide = player ? clampf((fabsf(side_speed) / fmaxf(speed, 3) - 0.08f) * 3, 0, 1) : 0;
     float delta = -x->steer_s * lock_of(c, fabsf(vlong_body));
-    if (vlong_body > 3 && !c->handbrake) {
+    bool sedan = player && c->model == CAR_SEDAN;
+    if (vlong_body > (player ? 5 : 3) && !c->handbrake) {
         float beta = atan2f(side_speed, vlong_body);
-        delta += clampf(beta * (player ? 0.45f + 0.1f * slide : 0.55f), -0.22f, 0.22f);
-        delta = clampf(delta, -0.6f, 0.6f);
+        float correction = player ? 0.27f + 0.24f * slide : 0.55f;
+        delta += clampf(beta * correction, -0.20f, 0.20f);
     }
+    if (player && vlong_body < -0.5f) delta *= 0.88f;
+    if (player) x->wheel_steer += (clampf(delta, -0.88f, 0.88f) - x->wheel_steer) * fminf(1, 24 * dt);
+    else x->wheel_steer = clampf(delta, -0.6f, 0.6f);
+    delta = x->wheel_steer;
 
     // engine force along the car
     float fdrive = 0;
     float vabs = fabsf(vlong_body);
     bool braking_now = false;
     float vm = tn->vmax * 1.05f;
-    if (reverse) fdrive = -0.38f * tn->accel * mass * brk * clampf(1 - vabs * vabs / 110, 0, 1);
-    else if (thr > 0.05f && vlong_body > -0.6f && x->shift_s <= 0.1f) {
+    if (reverse) fdrive = -(player ? 0.81f : 0.38f) * tn->accel * mass * brk *
+                          clampf(1 - vabs * vabs / (player ? 155 : 110), 0, 1);
+    else if (thr > 0.05f && vlong_body > -shift_speed && (player || x->shift_s <= 0.1f)) {
         float f = tn->accel * mass * thr * clampf(1 - vlong_body * vlong_body / (vm * vm), 0, 1);
         float boost = 1 + 0.35f * (1 - x->gear / 4.0f);
         fdrive = f * boost * power;
-    } else if (thr > 0.05f && vlong_body <= -0.6f) braking_now = true;
+        if (player && x->shift_s > 0) fdrive *= fmaxf(0.3f, 1 - x->shift_s * 5);
+    } else if (thr > 0.05f && vlong_body <= -shift_speed) braking_now = true;
     if (player && !c->handbrake && fdrive > 0) {
         float corner = fabsf(x->steer_s) * clampf((speed - 4) / 8, 0, 1);
-        fdrive *= 1 - 0.34f * corner - 0.18f * slide;
+        fdrive *= 1.10f - 0.21f * corner - 0.19f * slide;
     }
-    if (brk > 0.05f && vlong_body >= 0.6f) braking_now = true;
-    if (brk > 0.05f && vlong_body <= -0.6f && !reverse) braking_now = true;   // rolling back with nobody reversing
-    float bforce = braking_now ? (vlong_body < 0 ? fmaxf(thr, reverse ? 0 : brk) : brk) * 10.0f * mass : 0;
+    if (brk > 0.05f && vlong_body >= shift_speed) braking_now = true;
+    if (brk > 0.05f && vlong_body <= -shift_speed && !reverse) braking_now = true;   // rolling back with nobody reversing
+    float bforce = braking_now ? (vlong_body < 0 ? fmaxf(thr, reverse ? 0 : brk) : brk) * (player ? 11.8f : 10.0f) * mass : 0;
+    if (player && !reverse && !c->handbrake) {
+        float demand = vlong_body < -shift_speed ? fmaxf(thr, x->brake_s) : x->brake_s;
+        bforce = demand * Lerp(9.6f, 13.2f, clampf(speed / 18, 0, 1)) * mass;
+    }
     if (c->handbrake && !braking_now) bforce = 0;
 
     // suspension geometry
@@ -507,7 +535,8 @@ static void step_car(int ci, float dt)
         }
         Vector3 lh = left_h(fh);
         float vl = dot2(hv[w], fh), vs = dot2(hv[w], lh);
-        float mu = tn->grip * (front ? 1.05f : 1.0f);
+        float grip = player ? fmaxf(1.08f, tn->grip) : tn->grip;
+        float mu = grip * (front ? 1.05f : sedan && !c->handbrake ? 1.15f : 1.0f);
         float fmax = mu * Nw;
         Vector3 f2 = V(0, 0, 0);
         Vector3 rlow = V(rl.x, rl.y * 0.2f, rl.z);
@@ -520,10 +549,20 @@ static void step_car(int ci, float dt)
             x->slip[w] = vh > 3 ? 1.5f : 0;
         } else {
             float fx = 0;
-            if (!front) fx += fdrive * 0.5f;
+            if (!front) {
+                fx += fdrive * 0.5f;
+                // Reserve lateral grip when the driven axle is cornering.
+                if (player && !c->handbrake && speed > 3) {
+                    float turn = clampf(fabsf(vs) / fmaxf(speed * .13f, .8f), 0, 1);
+                    float drive_cap = fmax * Lerp(.96f, .68f, turn);
+                    fx = clampf(fx, -drive_cap, drive_cap);
+                }
+            }
             if (bforce > 0) {
                 float share = front ? 0.325f : 0.175f;
                 float fb = bforce * share;
+                if (player && !c->handbrake && speed < 14)
+                    fb = fminf(fb, fmax * Lerp(0.84f, 1.06f, clampf((speed - 5) / 9, 0, 1)));
                 float cap = mw * fabsf(vl) / dt;
                 fx -= (vl > 0 ? 1 : -1) * fminf(fb, cap);
             }
@@ -532,7 +571,7 @@ static void step_car(int ci, float dt)
             if (sat_l && fdrive != 0 && !front && vabs < 18) spinning = true;
             float lat_cap = fmax * sqrtf(fmaxf(0.1f, 1 - (fx / fmax) * (fx / fmax)));
             float slip_t = fabsf(vs) / fmaxf(fabsf(vl), 2.0f);
-            float xs = slip_t / (front ? 0.17f : 0.2f);
+            float xs = slip_t / (player ? (front ? 0.128f : 0.156f) : (front ? 0.17f : 0.2f));
             float fy = lat_cap * curve(xs);
             float stop = mw * fabsf(vs) / dt;
             fy = fminf(fy, stop);
@@ -541,7 +580,7 @@ static void step_car(int ci, float dt)
             x->slip[w] = sqrtf(xs * xs + (sat_l ? 1.4f * 1.4f : 0));
             if (!sat_l && x->slip[w] < 0.02f) x->slip[w] = 0;
             float roll = vl / m->wheel_r;
-            x->spin_w[w] = (sat_l && fdrive != 0 && !front) ? (vl + 7) / m->wheel_r : (sat_l && bforce > 0 ? 0 : roll);
+            x->spin_w[w] = (sat_l && fdrive != 0 && !front) ? (vl + copysignf(7, fdrive)) / m->wheel_r : (sat_l && bforce > 0 ? 0 : roll);
         }
         apply(&force, &torque, f2, rlow);
         // a sliding tyre that meets a kerb digs in and can flip the car
@@ -571,10 +610,11 @@ static void step_car(int ci, float dt)
     (void)side_load;
     if (player && (ground[0] || ground[1]) && (ground[2] || ground[3])) {
         // let the tail swing with the handbrake and settle once it's released
-        float damp = c->handbrake ? 0.55f : 1.15f + 4 * slide;
+        float damp = c->handbrake ? 0.55f : Lerp(0.65f, 1.85f, clampf(speed / 14, 0, 1)) + 4.3f * slide;
         torque.y -= c->angvel.y * damp * mass;
-        if (!c->handbrake && vlong_body > 0)
-            force = Vector3Subtract(force, Vector3Scale(left_h(norm2(fwd)), mass * side_speed * slide * 1.35f));
+        if (!c->handbrake)
+            force = Vector3Subtract(force, Vector3Scale(left_h(norm2(fwd)), mass * side_speed *
+                                    (0.75f + slide * (sedan ? 3.1f : 2.5f))));
     }
     c->skid += (clampf(maxskid, 0, 1) - c->skid) * fminf(1, 14 * dt);
 
@@ -614,17 +654,16 @@ static void step_car(int ci, float dt)
 
     // water: engine out, sinks slowly
     Vector3 o = origin_of(c);
-    if (is_water(c->pos.x, c->pos.z) && o.y < 0.1f) {
+    if (x->water || (is_water(c->pos.x, c->pos.z) && o.y < -0.16f)) {
         if (!x->water) {
             x->water = true;
-            fx_burst(FX_WATER, c->pos, V(0, 1, 0), 30);
+            fx_burst(FX_WATER, c->pos, V(0, 1, 0), 16);
             sfx(S_CRASH_SMALL, c->pos, 0.7f, 0.5f);
             c->fire_s = 0;
         }
-        force.y += mass * G * 0.9f;
-        force = Vector3Add(force, Vector3Scale(c->vel, -mass * 2.2f));
-        torque = Vector3Add(torque, Vector3Scale(c->angvel, -mass * 4));
-        if (c->pos.y < -4.2f) { force.y = 0; c->vel.y = fmaxf(c->vel.y, 0); c->pos.y = -4.2f; }
+        float surface = -1.13f + cy;
+        force = Vector3Scale(V(-c->vel.x * 3, (surface - c->pos.y) * 8 - c->vel.y * 5, -c->vel.z * 3), mass);
+        torque = Vector3Scale(Vector3Subtract(Vector3Scale(Vector3CrossProduct(up, V(0, 1, 0)), 5), c->angvel), mass * 3);
     }
 
     // integrate
@@ -644,12 +683,15 @@ static void step_car(int ci, float dt)
     float wl = Vector3Length(c->angvel);
     if (wl > 12) c->angvel = Vector3Scale(c->angvel, 12 / wl);
     c->pos = Vector3Add(c->pos, Vector3Scale(c->vel, dt));
+    world_bound(&c->pos, &c->vel, half_l(c) + 1);
     Quaternion dq = QuaternionMultiply((Quaternion){ c->angvel.x, c->angvel.y, c->angvel.z, 0 }, q);
     c->rot = QuaternionNormalize((Quaternion){ q.x + 0.5f * dt * dq.x, q.y + 0.5f * dt * dq.y, q.z + 0.5f * dt * dq.z, q.w + 0.5f * dt * dq.w });
 
     drive_gear(c, x, reverse ? vabs * 4.6f : fmaxf(vlong_body, 0), reverse ? brk : thr, spinning, dt);
     if (x->water) c->rpm *= 0.9f;
 }
+
+bool car_submerged(const Car *c) { return ex[c - cars].water; }
 
 // wheel visuals and skid marks, once per tick
 static void wheel_fx(int ci, float dt)
@@ -665,7 +707,7 @@ static void wheel_fx(int ci, float dt)
         p.y = ground_y(p.x, p.z);
         bool road = p.y < 0.05f;
         float fast = len2(c->vel);
-        on = on && (fast > 2.5f || x->spin_w[w] == 0 || x->slip[w] > 1.3f);
+        on = on && (fast > 5 || (c->handbrake && fast > 2.5f) || fabsf(x->spin_w[w]) * m->wheel_r > fast + 3);
         fx_skid(ci * 4 + w, p, m->wheel_r * 0.7f, on && road);
         if (on && c->skid > 0.55f && ((ticks + (uint64_t)ci * 3 + (uint64_t)w) % 5 == 0))
             fx_burst(road ? FX_SMOKE : FX_DUST, V(p.x, p.y + 0.1f, p.z), V(0, 1, 0), 1);
@@ -747,10 +789,21 @@ static void world_collide(int ci)
 static void car_vs_car(int a, int b)
 {
     Car *A = &cars[a], *B = &cars[b];
+    if (A->ai == AI_NET_PLAYER || B->ai == AI_NET_PLAYER ||
+        (A->ai == AI_NET && B->ai == AI_NET)) return;
     if (fabsf(A->pos.y - B->pos.y) > 1.1f) return;
     Foot fa = foot_of(A), fb = foot_of(B);
     Vector3 n; float d;
     if (!sat(&fa, &fb, &n, &d)) return;
+    if (A->ai == AI_NET || B->ai == AI_NET) {
+        Car *local = A->ai == AI_NET ? B : A;
+        Car *replica = local == A ? B : A;
+        if (local == B) n = Vector3Negate(n);
+        local->pos = Vector3Add(local->pos, Vector3Scale(n, d + .01f));
+        float toward = dot2(Vector3Subtract(local->vel, replica->vel), n);
+        if (toward < 0) local->vel = Vector3Subtract(local->vel, Vector3Scale(n, toward));
+        return;
+    }
     float ma = car_models[A->model].mass_kg, mb = car_models[B->model].mass_kg;
     bool sa = ex[a].asleep, sb = ex[b].asleep;
     if (sa) wake(a);
@@ -845,7 +898,7 @@ bool cars_push(Vector3 *p, float radius)
     bool hit = false;
     for (int i = 0; i < MAX_CARS; i++) {
         Car *c = &cars[i];
-        if (!c->used) continue;
+        if (!c->used || c->ai == AI_NET_PLAYER) continue;
         if (fabsf(c->pos.x - p->x) > 4 || fabsf(c->pos.z - p->z) > 4) continue;
         float bottom = origin_of(c).y, top = bottom + car_models[c->model].size.y;
         if (p->y + 1.7f < bottom + 0.2f || p->y > top) continue;
@@ -1149,19 +1202,24 @@ static bool ai_lane_drive(int ci, float dt, int mode, Vector3 goal, float v_goal
     } else if (lead >= 0 && lead_gap < 4.5f) {
         ob[no++] = (Obst){ fmaxf(lead_gap, 0.05f), lead_v, 1.0f };   // only brake when swerving won't save us
     }
-    // people on the road
+    // Look along the route so pedestrians between the old point probes count too.
     if (!reckless) {
-        static const float probe[3] = { 5, 9, 15 };
-        for (int i = 0; i < 3; i++) {
-            float dd = probe[i] * (1 + v / 14);
-            Vector3 pt = seg_point(segs, ns, dd);
-            int pi = ped_at(pt, 1.5f, c->driver);
-            if (pi >= 0 && peds[pi].state != PS_IN_CAR && peds[pi].state != PS_DEAD) {
-                ob[no++] = (Obst){ fmaxf(dd - hl - 1, 0.05f), 0, 1.5f };
-                ped_stop = true;
-                if (dd < 12 && x->honk_cd <= 0) { x->honk_s = 0.35f; x->honk_cd = 4; }
-                break;
-            }
+        float range = Clamp(5 + v + v*v / 12, 9, 36);
+        float closest = range;
+        for (int i = 0; i < MAX_PEDS; i++) {
+            const Ped *p = &peds[i];
+            if (!p->used || p->state == PS_IN_CAR || p->state == PS_DEAD) continue;
+            Vector3 pt = Vector3Add(p->pos, Vector3Scale(p->vel, 0.2f));
+            if (fabsf(pt.x - c->pos.x) > range || fabsf(pt.z - c->pos.z) > range ||
+                fabsf(pt.y - c->pos.y) > 1.8f) continue;
+            float lat = 0;
+            float dd = seg_gap_to(segs, ns, pt, hw + 0.6f, 0, &lat);
+            if (dd >= -hl && dd < closest) closest = dd;
+        }
+        if (closest < range) {
+            ob[no++] = (Obst){ fmaxf(closest - hl - 0.5f, 0.05f), 0, 1.5f };
+            ped_stop = true;
+            if (closest < 12 && x->honk_cd <= 0) { x->honk_s = 0.35f; x->honk_cd = 4; }
         }
     }
 
@@ -1405,6 +1463,15 @@ static bool spot_free(Vector3 p, float yaw, int model, float clear)
     return true;
 }
 
+bool car_parking_clear(Vector3 p, float yaw, int model)
+{
+    for (int i = 0; i < MAX_PEDS; i++) {
+        if (!peds[i].used || peds[i].car >= 0) continue;
+        if (Vector3DistanceSqr(peds[i].pos, p) < 3.4f * 3.4f) return false;
+    }
+    return !is_water(p.x, p.z) && spot_free(p, yaw, model, 0.45f);
+}
+
 static int count_ai(int kind)
 {
     int n = 0;
@@ -1486,8 +1553,9 @@ static bool try_spawn_parked(Vector3 around, float rmin, float rmax)
 
 static void manage_population(void)
 {
-    if (!nlanes) return;
-    Vector3 pf = focus();
+    if (!nlanes || multi_guest) return;
+    Vector3 host = focus();
+    Vector3 pf = multi_traffic_focus(host, (unsigned)(ticks / 30));
     bool initial = !popped || ticks < 90;
     int nt = count_ai(AI_TRAFFIC);
     int budget = initial ? 5 : (ticks % 4 == 0 ? 1 : 0);
@@ -1502,15 +1570,17 @@ static void manage_population(void)
     popped = true;
 
     // despawn far or wedged cars when nobody is looking
-    int i = (int)(ticks % MAX_CARS);
+    int i = (int)(ticks % ROAD_CARS);
     Car *c = &cars[i];
     if (!c->used || c->driver == PLAYER || i == peds[PLAYER].car) return;
-    float d = len2(Vector3Subtract(c->pos, pf));
+    float d = len2(Vector3Subtract(c->pos, host));
+    if (multi_traffic_near(c->pos) && c->pos.y > -5.5f) return;
     bool far = d > 180 && !in_view(c->pos, 330);   // recycled into the ring near the player
     bool wedged = (c->ai == AI_TRAFFIC || c->ai == AI_FLEE) && c->stuck_s > 8 && !in_view(c->pos, 400);
     bool junk = (c->ai == AI_NONE || c->ai == AI_WRECK || c->ai == AI_PARKED) && d > 300 && !in_view(c->pos, 500);
     bool off_world = fabsf(c->pos.x) > WORLD_HALF + 60 || fabsf(c->pos.z) > WORLD_HALF + 60;
-    if ((far && (c->ai == AI_TRAFFIC || c->ai == AI_FLEE)) || wedged || junk || off_world || c->pos.y < -5.5f) car_remove(i);
+    if ((far && (c->ai == AI_TRAFFIC || c->ai == AI_FLEE)) || wedged || junk || off_world ||
+        (ex[i].water && d > 55) || c->pos.y < -5.5f) car_remove(i);
 }
 
 // ---------------------------------------------------------------- per-car update
@@ -1549,7 +1619,8 @@ static void fire_and_smoke(int ci, float dt)
 
 static void lights_flags(Car *c)
 {
-    c->lights = night() && c->ai != AI_WRECK;
+    c->lights = (c->lights_mode == 1 || (!c->lights_mode && night())) &&
+                c->ai != AI_WRECK && !car_submerged(c);
 }
 
 static void control(int ci, float dt)
@@ -1627,7 +1698,7 @@ void cars_tick(float dt)
     for (int i = 0; i < MAX_PEDS; i++) if (ped_hit_cd[i] > 0) ped_hit_cd[i] -= dt;
     for (int i = 0; i < MAX_CARS; i++) {
         Car *c = &cars[i];
-        if (!c->used) continue;
+        if (!c->used || c->ai >= AI_NET) continue;
         Ex *x = &ex[i];
         sync_driver(i);
         if (c->driver >= 0 && x->asleep) wake(i);
@@ -1643,7 +1714,19 @@ void cars_tick(float dt)
 #ifdef CAR_TEST
         Vector3 vb = c->vel;
 #endif
+        bool lean = c->driver == PLAYER || Vector3DistanceSqr(c->pos, cam.position) < 55*55;
+        float speed_before = lean ? car_speed(c) : 0;
         for (int s = 0; s < SUBSTEPS; s++) step_car(i, dt / SUBSTEPS);
+        float speed_after = lean ? car_speed(c) : 0;
+        bool planted = !x->water && (c->wheel_ground[0] || c->wheel_ground[1]) &&
+                       (c->wheel_ground[2] || c->wheel_ground[3]);
+        float pitch = lean && planted ? clampf((speed_before - speed_after) * 0.25f, -0.033f, 0.038f) : 0;
+        float roll = lean && planted ? clampf(c->angvel.y * speed_after * 0.007f, -0.052f, 0.052f) : 0;
+        // Two non-oscillating stages soften steering impulses and the return to neutral.
+        x->pitch_input = Lerp(x->pitch_input, pitch, 10 * dt);
+        x->roll_input = Lerp(x->roll_input, roll, 8 * dt);
+        x->body_pitch = Lerp(x->body_pitch, x->pitch_input, 7 * dt);
+        x->body_roll = Lerp(x->body_roll, x->roll_input, 7 * dt);
 #ifdef CAR_TEST
         if (getenv("CAR_DBG3") && i == tcar && ticks % 30 == 0) printf("dv/dt %.2f speed %.1f\n", (c->vel.z - vb.z) / dt + (c->vel.x - vb.x) / dt, car_speed(c));
 #endif
@@ -1655,7 +1738,7 @@ void cars_tick(float dt)
 #endif
     for (int i = 0; i < MAX_CARS; i++) {
         Car *c = &cars[i];
-        if (!c->used) continue;
+        if (!c->used || c->ai >= AI_NET) continue;
         if (ex[i].asleep && c->ai == AI_PARKED && c->driver < 0) {
             // sleeping cars still collide with awake ones, handled in the pair loop
         } else {
@@ -1674,9 +1757,9 @@ void cars_tick(float dt)
     for (int i = 0; i < MAX_CARS; i++) {
         if (!cars[i].used) continue;
         for (int j = i + 1; j < MAX_CARS; j++) {
-            if (!cars[j].used) continue;
+            if (!cars[j].used || (cars[i].ai >= AI_NET && cars[j].ai >= AI_NET)) continue;
             if (fabsf(cars[i].pos.x - cars[j].pos.x) > 6 || fabsf(cars[i].pos.z - cars[j].pos.z) > 6) continue;
-            if (ex[i].asleep && ex[j].asleep) continue;
+            if (cars[i].ai < AI_NET && cars[j].ai < AI_NET && ex[i].asleep && ex[j].asleep) continue;
             car_vs_car(i, j);
         }
     }
@@ -1684,7 +1767,7 @@ void cars_tick(float dt)
     dbg("pairs");
 #endif
     for (int i = 0; i < MAX_CARS; i++) {
-        if (!cars[i].used) continue;
+        if (!cars[i].used || cars[i].ai >= AI_NET) continue;
         car_vs_peds(i);
         fire_and_smoke(i, dt);
     }
@@ -1697,13 +1780,29 @@ void cars_tick(float dt)
 
 // ---------------------------------------------------------------- drawing
 
-static void headlight(Car *c, float reach, float radius, float k)
+static Matrix body_matrix(const Car *c, Matrix chassis)
 {
-    Vector3 f = car_fwd(c), l = qrot(c->rot, V(1, 0, 0));
-    Vector3 base = Vector3Add(Vector3Add(c->pos, Vector3Scale(f, half_l(c) + reach)), V(0, 0.1f, 0));
-    Vector3 color = V(1.45f * k, 0.95f * k, 0.48f * k);
-    light_add(Vector3Add(base, Vector3Scale(l, 0.5f)), color, radius);
-    light_add(Vector3Subtract(base, Vector3Scale(l, 0.5f)), color, radius);
+    if (c->ai >= AI_NET) return chassis;
+    const Ex *x = &ex[c - cars];
+    if (fabsf(x->body_pitch) + fabsf(x->body_roll) < 0.0005f) return chassis;
+    float y = com_y(c);
+    Matrix lean = MatrixMultiply(MatrixRotateX(x->body_pitch), MatrixRotateZ(x->body_roll));
+    return MatrixMultiply(MatrixMultiply(MatrixMultiply(MatrixTranslate(0, -y, 0), lean),
+                                        MatrixTranslate(0, y, 0)), chassis);
+}
+
+static void headlight(const Car *c, float reach, float radius, float k)
+{
+    Matrix body = body_matrix(c, car_matrix(c));
+    const CarModel *m = &car_models[c->model];
+    Vector3 color = V(3.4f * k, 2.65f * k, 1.75f * k);
+    Vector3 dir = Vector3Normalize(Vector3Subtract(Vector3Transform(V(0, -0.18f, 1), body),
+                                                   Vector3Transform(V(0, 0, 0), body)));
+    for (int i = 0; i < 2; i++) {
+        Vector3 at = m->lamp[i];
+        at.z += 0.05f;
+        light_beam(Vector3Transform(at, body), dir, color, radius + reach);
+    }
 }
 
 static bool strobe_on(float phase)
@@ -1712,14 +1811,15 @@ static bool strobe_on(float phase)
     return phase < 0.12f || (phase > 0.2f && phase < 0.32f);
 }
 
-static void car_lights(void)
+void cars_light_emit(void)
 {
-    int budget = 8;
+    int budget = 3 + render_quality * 2;
     int pc = peds[PLAYER].car;
     float ph = (float)game_s * 2.6f;
+    if (pc >= 0 && cars[pc].used && cars[pc].lights) headlight(&cars[pc], 4, 13, 1);
     if (night()) {
         bool done[MAX_CARS] = { 0 };
-        if (pc >= 0 && cars[pc].used && cars[pc].ai != AI_WRECK) { headlight(&cars[pc], 4, 14, 1.0f); done[pc] = true; budget -= 2; }
+        if (pc >= 0) done[pc] = true;
         for (; budget > 0; budget--) {
             int best = -1;
             float bd = 40 * 40;
@@ -1741,10 +1841,10 @@ static void car_lights(void)
         if (!c->used || !c->siren) continue;
         if (Vector3DistanceSqr(c->pos, cam.position) > 90 * 90) continue;
         sirens++;
-        Vector3 roof = Vector3Add(c->pos, V(0, car_models[c->model].size.y * 0.65f, 0));
-        Vector3 l = qrot(c->rot, V(1, 0, 0));
-        if (strobe_on(ph)) light_add(Vector3Add(roof, Vector3Scale(l, 0.3f)), V(7, 0.3f, 0.2f), 24);
-        if (strobe_on(ph + 0.5f)) light_add(Vector3Subtract(roof, Vector3Scale(l, 0.3f)), V(0.4f, 1.0f, 7), 24);
+        Matrix body = body_matrix(c, car_matrix(c));
+        float roof = car_models[c->model].bounds.max.y + 0.13f;
+        if (strobe_on(ph)) light_add(Vector3Transform(V(0.3f, roof, 0), body), V(7, 0.3f, 0.2f), 24);
+        if (strobe_on(ph + 0.5f)) light_add(Vector3Transform(V(-0.3f, roof, 0), body), V(0.4f, 1.0f, 7), 24);
     }
 }
 
@@ -1753,13 +1853,13 @@ void cars_draw(int pass)
 #ifdef CAR_TEST
     if (getenv("CAR_LIST") && pass == PASS_MAIN) for (int i = 0; i < MAX_CARS; i++) if (cars[i].used) printf("car %d ai %d model %d pos %.1f %.1f %.1f cam %.1f %.1f %.1f\n", i, cars[i].ai, cars[i].model, cars[i].pos.x, cars[i].pos.y, cars[i].pos.z, cam.position.x, cam.position.y, cam.position.z);
 #endif
-    if (pass == PASS_MAIN) car_lights();
     for (int i = 0; i < MAX_CARS; i++) {
         Car *c = &cars[i];
         if (!c->used) continue;
         float d2 = Vector3DistanceSqr(c->pos, cam.position);
         if (d2 > 450 * 450) continue;
         const CarModel *m = &car_models[c->model];
+        if (!world_sphere_visible(c->pos, 0.65f * (m->size.x + m->size.y + m->size.z))) continue;
         Matrix M = car_matrix(c);
         int flags = 0;
         if (c->lights) flags |= 1;
@@ -1769,22 +1869,29 @@ void cars_draw(int pass)
         Color tint = c->paint;
         if (c->model == CAR_COP || c->model == CAR_TAXI) tint = c->ai == AI_WRECK ? (Color){ 40, 38, 36, 255 } : WHITE;
         tint.a = (unsigned char)flags;
+#ifdef CAR_TEST
         if (getenv("CAR_T")) tint = (Color){ 200, 200, 200, 0 };
         if (getenv("CAR_BS")) M = MatrixMultiply(MatrixScale(atof(getenv("CAR_BS")), atof(getenv("CAR_BS")), atof(getenv("CAR_BS"))), M);
         if (getenv("CAR_SKIP") && i == atoi(getenv("CAR_SKIP"))) continue;
         if (getenv("CAR_ONLY") && i != atoi(getenv("CAR_ONLY"))) continue;
-        if (!getenv("CAR_NOBODY")) draw_mesh(m->body, M, tint, MAT_CAR);
+        if (!getenv("CAR_NOBODY")) draw_mesh(m->body, body_matrix(c, M), tint, MAT_CAR);
+#else
+        draw_mesh(m->body, body_matrix(c, M), tint, MAT_CAR);
+#endif
         Color wt = c->ai == AI_WRECK ? (Color){ 60, 60, 60, 255 } : WHITE;
         wt.a = 0;
         for (int w = 0; w < 4; w++) {
             bool left = m->wheel_pos[w].x > 0;
             float steer = 0;
-            if (w < 2) steer = -ex[i].steer_s * lock_of(c, fabsf(car_speed(c)));
+            if (w < 2 && c->ai < AI_NET) steer = ex[i].wheel_steer;
             Matrix spin = MatrixRotateX(left ? c->wheel_spin[w] : -c->wheel_spin[w]);
             Matrix yaw = MatrixRotateY(steer + (left ? 0 : PI));
             Matrix t = MatrixTranslate(m->wheel_pos[w].x, m->wheel_r + c->wheel_comp[w], m->wheel_pos[w].z);
             Matrix W = MatrixMultiply(MatrixMultiply(MatrixMultiply(spin, yaw), t), M);
-            if (!getenv("CAR_NOWHEEL")) draw_mesh(m->wheel, W, wt, MAT_CAR);
+#ifdef CAR_TEST
+            if (getenv("CAR_NOWHEEL")) continue;
+#endif
+            draw_mesh(m->wheel, W, wt, MAT_CAR);
         }
     }
 }

@@ -3,18 +3,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 #ifdef _WIN32
 // native threads: pulling in winpthreads for one fork/join costs 20 KB
 typedef struct { void *(*fn)(void *); void *arg; void *h; } Thread;
 __declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long (__stdcall *)(void *), void *, unsigned long, unsigned long *);
 __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
 static unsigned long __stdcall thread_main(void *p) { Thread *t = p; t->fn(t->arg); return 0; }
-static void thread_start(Thread *t, void *(*fn)(void *), void *arg) { t->fn = fn; t->arg = arg; t->h = CreateThread(0, 0, thread_main, t, 0, 0); }
-static void thread_join(Thread *t) { WaitForSingleObject(t->h, 0xFFFFFFFF); }
+__declspec(dllimport) int __stdcall CloseHandle(void *);
+static bool thread_start(Thread *t, void *(*fn)(void *), void *arg)
+{
+    *t = (Thread){fn, arg, NULL};
+    t->h = CreateThread(0, 0, thread_main, t, 0, 0);
+    return t->h != NULL;
+}
+static void thread_join(Thread *t) { WaitForSingleObject(t->h, 0xFFFFFFFF); CloseHandle(t->h); }
 #else
 #include <pthread.h>
 typedef pthread_t Thread;
-static void thread_start(Thread *t, void *(*fn)(void *), void *arg) { pthread_create(t, NULL, fn, arg); }
+static bool thread_start(Thread *t, void *(*fn)(void *), void *arg) { return pthread_create(t, NULL, fn, arg) == 0; }
 static void thread_join(Thread *t) { pthread_join(*t, NULL); }
 #endif
 
@@ -23,7 +30,9 @@ static void thread_join(Thread *t) { pthread_join(*t, NULL); }
 Lane *lanes; int nlanes;
 WalkNode *walk; int nwalk;
 Shop *shops; int nshops;
-Vector3 hospital_pos, police_pos;
+Vector3 hospital_pos, police_pos, garage_pos;
+static Vector3 garages[128];
+static int ngarages;
 GLuint world_tex, sig_tex;
 Vector2 layer_cells[L_COUNT];
 
@@ -103,7 +112,6 @@ static void p_asphalt(float u, float v, int ix, int iy, float *c)
     if (cr < 0.006f) b *= 0.5f + cr * 80;
     float cr2 = fabsf(tn(u, v, 3, 3, .8f, .6f) - 0.5f);
     if (cr2 < 0.004f) b *= 0.55f + cr2 * 100;
-    if (u > .18f && u < .48f && v > .30f && v < .43f) { b = b * 0.8f + 0.01f; if (u < .185f || u > .475f || v < .305f || v > .425f) b *= 0.6f; }
     float o = tn(u, v, 4, 4, .1f, .9f);
     if (o > 0.8f) b *= mixf(1, .78f, sm(.8f, .88f, o));
     RGB(b * 0.98f, b, b * 1.04f);
@@ -114,7 +122,7 @@ static void p_sidewalk(float u, float v, int ix, int iy, float *c)
     float fu = u * 2, fv = v * 2;
     int si = (int)fu, sj = (int)fv;
     float a = fu - si, b = fv - sj;
-    float g = 0.62f + (hf(si, sj, 5) - 0.5f) * 0.07f + (tn(u, v, 4, 4, .3f, .2f) - 0.5f) * 0.08f + (hf(ix, iy, 6) - 0.5f) * 0.05f;
+    float g = 0.62f + (hf(si, sj, 5) - 0.5f) * 0.10f + (tn(u, v, 4, 4, .3f, .2f) - 0.5f) * 0.08f + (hf(ix, iy, 6) - 0.5f) * 0.033f;
     float j = fminf(fminf(a, 1 - a), fminf(b, 1 - b));
     if (j < 0.011f) g *= 0.6f; else if (j < 0.02f) g *= 0.9f;
     RGB(g, g * 0.99f, g * 0.95f);
@@ -532,9 +540,9 @@ static float wear(float u, float v, int s)
 
 static void p_dash(float u, float v, int ix, int iy, float *c)
 {
-    bool on = v < 0.3333f && u > 0.1f && u < 0.9f;
+    bool on = v < 0.38f && u > 0.1f && u < 0.9f;
     c[3] = on ? 0.97f * wear(u, v, 1) + 0.03f : 0;
-    c[3] = c[3] > 0.45f ? 1 : 0;
+    c[3] = c[3] > 0.36f ? 1 : 0;
     RGB(0.93f, 0.93f, 0.9f);
 }
 
@@ -692,6 +700,8 @@ static void paint_sign_sheet(uint8_t *dst, int sheet)
 
 typedef struct { uint8_t *data; int from, to; } Job;
 
+static atomic_int painting;
+
 static void *paint_job(void *arg)
 {
     Job *j = arg;
@@ -707,6 +717,7 @@ static void *paint_job(void *arg)
                 q[2] = (uint8_t)(sat(c[2]) * 255 + 0.5f); q[3] = (uint8_t)(sat(c[3]) * 255 + 0.5f);
             }
     }
+    atomic_fetch_sub(&painting, 1);
     return NULL;
 }
 
@@ -719,11 +730,16 @@ static void texture_build(void)
     enum { NT_THREADS = 6 };
     Thread th[NT_THREADS];
     Job jobs[NT_THREADS];
+    bool started[NT_THREADS];
+    atomic_store(&painting, NT_THREADS);
     for (int t = 0; t < NT_THREADS; t++) {
         jobs[t] = (Job){ data, t * NDEFS / NT_THREADS, (t + 1) * NDEFS / NT_THREADS };
-        thread_start(&th[t], paint_job, &jobs[t]);
+        started[t] = thread_start(&th[t], paint_job, &jobs[t]);
+        if (!started[t]) paint_job(&jobs[t]);
     }
-    for (int t = 0; t < NT_THREADS; t++) thread_join(&th[t]);
+    while (atomic_load(&painting) > 0 && hud_loading("Building city textures", 2))
+        WaitTime(.016);
+    for (int t = 0; t < NT_THREADS; t++) if (started[t]) thread_join(&th[t]);
     for (int s = 0; s < 4; s++) paint_sign_sheet(data + (size_t)(L_SIGN0 + s) * TS * TS * 4, s);
 
     glGenTextures(1, &world_tex);
@@ -936,6 +952,8 @@ static void cyl(int part, float x, float y0, float z, float y1, float r, int n, 
 
 static Vector3 lamp_pos[2048];
 static int nlamp;
+static struct {Vector3 p, dir; int group;} signal_glows[768];
+static int nsignal_glows;
 
 static void add_lamp(Vector3 p) { if (nlamp < 2048) lamp_pos[nlamp++] = p; }
 
@@ -950,8 +968,11 @@ int world_lamps(Vector3 near, Vector4 *out, int max)
         int k = n < max ? n++ : max - 1;
         while (k > 0 && dist[k - 1] > d) { dist[k] = dist[k - 1]; out[k] = out[k - 1]; k--; }
         dist[k] = d;
-        out[k] = (Vector4){ lamp_pos[i].x, lamp_pos[i].y - 0.3f, lamp_pos[i].z, 21.0f };
+        out[k] = (Vector4){ lamp_pos[i].x, lamp_pos[i].y - 0.3f, lamp_pos[i].z, 1 };
     }
+    float cutoff = n == max ? sqrtf(dist[n-1]) : 110;
+    for (int i = 0; i < n; i++)
+        out[i].w = 1 - sm(fmaxf(0, cutoff - 28), cutoff, sqrtf(dist[i]));
     return n;
 }
 
@@ -981,11 +1002,19 @@ static void signal_head(Vector3 p, int side, int group)
     float w = 0.2f, d = 0.18f, h = 0.55f;
     bool zface = side < 2;
     float hx = zface ? w : d, hz = zface ? d : w;
+    Vector3 dir = {side == 2 ? -1 : side == 3, 0, side == 0 ? -1 : side == 1};
+    if (nsignal_glows < (int)(sizeof signal_glows / sizeof *signal_glows)) {
+        int i = nsignal_glows++;
+        signal_glows[i].p = Vector3Add(p, Vector3Scale(dir, 0.25f));
+        signal_glows[i].dir = dir;
+        signal_glows[i].group = group;
+    }
     sbox(p.x - hx, p.y - h, p.z - hz, p.x + hx, p.y + h, p.z + hz, M_BLACK, M_BLACK);
     for (int k = 0; k < 3; k++) {
         float y = p.y + 0.34f - k * 0.34f;
         Mat lm = mf(M(L_PLAIN, 0xffffff), F_SIGNAL, (float)(group * 4 + k));
-        float off = 0.01f;
+        // Keep the lenses separated from the opaque housing at long distances.
+        float off = 0.055f;
         switch (side) {
         case 0: quadv(GEO_SOLID, V3(p.x + 0.13f, y - 0.13f, p.z - hz - off), V3(-0.26f, 0, 0), V3(0, 0.26f, 0), 0, 0, 1, 1, lm); break;
         case 1: quadv(GEO_SOLID, V3(p.x - 0.13f, y - 0.13f, p.z + hz + off), V3(0.26f, 0, 0), V3(0, 0.26f, 0), 0, 0, 1, 1, lm); break;
@@ -1301,14 +1330,11 @@ static void patches_and_manholes(Vector3 a, Vector3 b, float hw)
             o.y = 0.014f;
             quadv(GEO_GROUND, o, Vector3Scale(s, 0.8f), Vector3Scale(dir, 0.8f), 0, 0, 1, 1, mf(M(L_MANHOLE, 0xffffff), F_CUT | F_DECAL, 0));
         } else {
-            float pw = rf(1.2f, 2.4f), pl = rf(2.5f, 6.0f);
+            float pw = fminf(rf(1.2f, 2.4f), 2 * (hw - fabsf(off) - 0.25f)), pl = rf(2.5f, 6.0f);
             Vector3 o = Vector3Subtract(p, Vector3Scale(s, pw * 0.5f));
-            o.y = 0.013f;
-            Mat pm = mf(M(L_ASPHALT, (int)(rf(0.62f, 0.86f) * 255) * 0x010101), F_DECAL, 0);
-            Vector3 su = Vector3Scale(s, pw), dl = Vector3Scale(dir, pl);
-            float us = 1.0f / layer_size[L_ASPHALT];
-            quad_pn(GEO_GROUND, o, Vector3Add(o, su), Vector3Add(Vector3Add(o, su), dl), Vector3Add(o, dl), V3(0, 1, 0),
-                    o.x * us, o.z * us, (o.x + su.x) * us, (o.z + su.z) * us, pm);
+            Mat pm = mf(M(L_ASPHALT, (int)(rf(0.89f, 0.97f) * 255) * 0x010101), F_DECAL, 0);
+            Vector3 end = Vector3Add(o, Vector3Add(Vector3Scale(s, pw), Vector3Scale(dir, pl)));
+            hq(GEO_GROUND, o.x, o.z, end.x, end.z, 0.011f, pm);
         }
     }
 }
@@ -1372,6 +1398,24 @@ static void build_sidewalks(void)
             hq(GEO_GROUND, x0, z0 + 0.22f, x0 + 0.22f, z1 - 0.22f, SWY + 0.002f, top);
             hq(GEO_GROUND, x1 - 0.22f, z0 + 0.22f, x1, z1 - 0.22f, SWY + 0.002f, top);
         }
+    // Perimeter pavement continues across the ends of the carriageways.
+    // Interior intersections fill the gap between sidewalk rectangles with road, but these do not.
+    for (int i = 0; i < ngx; i++) {
+        float lo = gx[i] - rhx[i], hi = gx[i] + rhx[i];
+        float near_z = gz[0] - rhz[0], far_z = gz[ngz-1] + rhz[ngz-1];
+        hq(GEO_GROUND, lo, zmin_o, hi, near_z, SWY, M_SIDEWALK);
+        hq(GEO_GROUND, lo, far_z, hi, zmax_o, SWY, M_SIDEWALK);
+        vfm(GEO_GROUND, 1, lo, hi, near_z, 0, SWY, M(L_CURB, 0xffffff));
+        vfm(GEO_GROUND, 0, lo, hi, far_z, 0, SWY, M(L_CURB, 0xffffff));
+    }
+    for (int j = 0; j < ngz; j++) {
+        float lo = gz[j] - rhz[j], hi = gz[j] + rhz[j];
+        float near_x = gx[0] - rhx[0], far_x = gx[ngx-1] + rhx[ngx-1];
+        hq(GEO_GROUND, xmin_o, lo, near_x, hi, SWY, M_SIDEWALK);
+        hq(GEO_GROUND, far_x, lo, xmax_o, hi, SWY, M_SIDEWALK);
+        vfm(GEO_GROUND, 3, lo, hi, near_x, 0, SWY, M(L_CURB, 0xffffff));
+        vfm(GEO_GROUND, 2, lo, hi, far_x, 0, SWY, M(L_CURB, 0xffffff));
+    }
 }
 
 static void build_signals(int i, int j)
@@ -1393,13 +1437,14 @@ static void build_signals(int i, int j)
         tube(GEO_SOLID, V3(P.x, SWY, P.z), V3(P.x, top, P.z), 0.13f, 0.09f, 8, M_STEEL, 1, 3);
         add_box(P.x - 0.18f, 0, P.z - 0.18f, P.x + 0.18f, 2, P.z + 0.18f);
         int nl = hwr > 7 ? 2 : 1;
-        Vector3 tipc = Vector3Add(along, Vector3Scale(r, 1.75f + 3.5f * (nl - 1)));
-        tube(GEO_SOLID, V3(P.x, top - 0.1f, P.z), V3(tipc.x, top, tipc.z), 0.08f, 0.05f, 6, M_STEEL, 1, 2);
+        // The curb is on +r. The head at 1.75 m is the farthest from the pole.
+        Vector3 tipc = Vector3Add(along, Vector3Scale(r, 1.63f));
+        tube(GEO_SOLID, V3(P.x, top, P.z), V3(tipc.x, top, tipc.z), 0.13f, 0.085f, 8, M_STEEL, 1, 2);
         int face = alongx ? (dx[d] > 0 ? 2 : 3) : (dz[d] > 0 ? 0 : 1);
         for (int k = 0; k < nl; k++) {
             Vector3 hp = Vector3Add(along, Vector3Scale(r, 1.75f + 3.5f * k));
             signal_head(V3(hp.x, top - 0.75f, hp.z), face, group);
-            tube(GEO_SOLID, V3(hp.x, top - 0.1f, hp.z), V3(hp.x, top - 0.2f, hp.z), 0.04f, 0.04f, 5, M_STEEL, 1, 1);
+            tube(GEO_SOLID, V3(hp.x, top, hp.z), V3(hp.x, top - 0.24f, hp.z), 0.07f, 0.07f, 6, M_STEEL, 1, 1);
         }
     }
 }
@@ -1596,6 +1641,7 @@ static void house(Rect lot, int face)
         float ga, gb, gc;
         side_span(gr, face, &ga, &gb, &gc);
         vf(GEO_SOLID, face, ga + 0.4f, gb - 0.4f, gc + off, SWY, SWY + 2.4f, M(L_GARAGE, 0xf4f0e8), 0, 1, 0, 1);
+        if (ngarages < 128) garages[ngarages++] = side_pt(gr, face, (gb - ga) * 0.5f, 5, SWY);
         add_box(gr.x0, 0, gr.z0, gr.x1, SWY + gh, gr.z1);
         hip_roof(gr, SWY + gh, 0.9f, 0.3f, M(L_SHINGLE, shing[ri(4)]));
     }
@@ -2550,11 +2596,28 @@ void world_tick(float dt)
 {
     clock_s += dt;
     sig_update();
-    day_hours += dt / 60.0f;
+    // One simulated hour takes 18 seconds of active play.
+    day_hours += dt / 18.0f;
     if (day_hours >= 24) day_hours -= 24;
 }
 
 int light_state(int light) { return light < 0 || light >= 256 ? 0 : sig_state[light]; }
+
+void world_signal_glows(Vector3 eye)
+{
+    static const Vector3 colors[] = {{.15f, 1, .42f}, {1, .55f, .10f}, {1, .10f, .04f}};
+    for (int i = 0; i < nsignal_glows; i++) {
+        Vector3 p = signal_glows[i].p;
+        Vector3 d = Vector3Subtract(eye, p);
+        float d2 = Vector3LengthSqr(d);
+        float front = Vector3DotProduct(d, signal_glows[i].dir);
+        if (d2 > 92*92 || front <= 0) continue;
+        int state = light_state(signal_glows[i].group);
+        p.y += (state - 1) * .34f;
+        fx_lamp_glow(p, colors[state], .28f, (.12f + r_night * .24f) *
+                     Clamp(front / sqrtf(fmaxf(d2, .01f)), 0, 1) * (1 - sm(60, 92, sqrtf(d2))));
+    }
+}
 
 bool walk_light_ok(int light)
 {
@@ -2564,6 +2627,11 @@ bool walk_light_ok(int light)
 
 void world_frame(void)
 {
+    static uint8_t uploaded[256];
+    static bool ready;
+    if (ready && !memcmp(uploaded, sig_state, sizeof uploaded)) return;
+    ready = true;
+    memcpy(uploaded, sig_state, sizeof uploaded);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, sig_tex);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RED, GL_UNSIGNED_BYTE, sig_state);
@@ -2849,15 +2917,25 @@ bool is_water(float x, float z) { return world_coast(x, z) < -1.7f && !on_pier(x
 float ground_y(float x, float z)
 {
     if (on_pier(x, z)) return 0.05f;
-    if (is_water(x, z)) return -2;
     if (x > xmin_o && x < xmax_o && z > zmin_o && z < zmax_o) {
-        for (int i = 0; i < ngx; i++) if (fabsf(x - gx[i]) < rhx[i]) return 0;
-        for (int j = 0; j < ngz; j++) if (fabsf(z - gz[j]) < rhz[j]) return 0;
+        if (z >= gz[0] - rhz[0] && z <= gz[ngz-1] + rhz[ngz-1])
+            for (int i = 0; i < ngx; i++) if (fabsf(x - gx[i]) < rhx[i]) return 0;
+        if (x >= gx[0] - rhx[0] && x <= gx[ngx-1] + rhx[ngx-1])
+            for (int j = 0; j < ngz; j++) if (fabsf(z - gz[j]) < rhz[j]) return 0;
         return SWY;
     }
     if (x >= xmax_o && x < xmax_o + 9 && z > zmin_o && z < zmax_o + 9) return SWY + 0.01f;
     if (z >= zmax_o && z < zmax_o + 9 && x > 152 && x < xmax_o) return SWY + 0.01f;
-    return 0;
+    return fmaxf(-2, th(x, z));
+}
+
+void world_bound(Vector3 *pos, Vector3 *vel, float margin)
+{
+    float limit = WORLD_HALF - margin;
+    if (fabsf(pos->x) > limit && pos->x * vel->x > 0) vel->x = 0;
+    if (fabsf(pos->z) > limit && pos->z * vel->z > 0) vel->z = 0;
+    pos->x = Clamp(pos->x, -limit, limit);
+    pos->z = Clamp(pos->z, -limit, limit);
 }
 
 bool world_push(Vector3 *p, float radius, float height)
@@ -3019,6 +3097,9 @@ static void upload(void)
 static float planes[6][4];
 static Vector3 cull_c;
 static float cull_r;
+static unsigned short visible_chunks[CHN * CHN];
+static int nvisible;
+static bool chunk_visible(const Chunk *c);
 
 void world_cull(Matrix m, Vector3 center, float radius)
 {
@@ -3035,6 +3116,18 @@ void world_cull(Matrix m, Vector3 center, float radius)
     }
     cull_c = center;
     cull_r = radius;
+    nvisible = 0;
+    for (int i = 0; i < CHN * CHN; i++)
+        if (chunk_visible(&chunks[i])) visible_chunks[nvisible++] = (unsigned short)i;
+}
+
+bool world_sphere_visible(Vector3 center, float radius)
+{
+    for (int i = 0; i < 6; i++) {
+        const float *p = planes[i];
+        if (p[0]*center.x + p[1]*center.y + p[2]*center.z + p[3] < -radius) return false;
+    }
+    return true;
 }
 
 static bool chunk_visible(const Chunk *c)
@@ -3056,8 +3149,9 @@ void world_draw_part(int part)
     static GLsizei counts[CHN * CHN];
     static const void *offs[CHN * CHN];
     int n = 0;
-    for (int c = 0; c < CHN * CHN; c++) {
-        if (!chunks[c].count[part] || !chunk_visible(&chunks[c])) continue;
+    for (int i = 0; i < nvisible; i++) {
+        int c = visible_chunks[i];
+        if (!chunks[c].count[part]) continue;
         counts[n] = chunks[c].count[part];
         offs[n] = (const void *)((uintptr_t)chunks[c].first[part] * 4);
         n++;
@@ -3078,22 +3172,53 @@ void world_draw(int pass)
 
 // ---------------------------------------------------------------- build
 
+Vector3 world_service_site(Vector3 area)
+{
+    Vector3 best = area;
+    float distance = 120 * 120;
+    for (int i = 0; i < ngarages; i++) {
+        Vector3 door = garages[i];
+        float d = Vector3DistanceSqr(door, area);
+        if (d >= distance || Vector3DistanceSqr(door, garage_pos) < 70 * 70 || nearest_lane(door, 25) < 0) continue;
+        best = door;
+        distance = d;
+    }
+    return best;
+}
+
 void world_build(uint32_t seed)
 {
     (void)seed;
     M_STEEL = M(L_METAL, 0x9aa0a6); M_BLACK = M(L_PLAIN, 0x202224); M_DARK = M(L_PLAIN, 0x3a3e42);
+    hud_loading("Building city textures", 2);
     texture_build();
+    hud_loading("Building streets", 3);
     make_grid();
     build_terrain();
     build_water();
     build_roads();
     build_sidewalks();
     for (int i = 0; i < ngx; i++) for (int j = 0; j < ngz; j++) build_signals(i, j);
+    hud_loading("Building neighborhoods", 4);
     build_blocks();
     build_outside();
+    hud_loading("Connecting roads and sidewalks", 5);
     build_lanes();
     build_walk();
     grids_build();
+    float best = 1e9f;
+    for (int i = 0; i < ngarages; i++) {
+        Vector3 p = garages[i];
+        int lane = nearest_lane(p, 20);
+        if (lane < 0 || world_push(&p, 0.5f, 1.75f)) continue;
+        float score = fabsf(Vector3Distance(p, police_pos) - 75);
+        if (score < best) { garage_pos = p; best = score; }
+    }
+    if (best > 25) {
+        int node = nearest_walk(Vector3Add(police_pos, V3(0, 0, 75)), 40);
+        if (node >= 0) garage_pos = walk[node].p;
+    }
+    hud_loading("Uploading city geometry", 6);
     upload();
     for (int g = 0; g < 256; g++) sig_off[g] = rf(0, 33);
     sig_update();

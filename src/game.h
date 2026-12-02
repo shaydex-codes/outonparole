@@ -17,7 +17,7 @@ enum {
     BTN_FIRE = 1 << 0, BTN_AIM = 1 << 1, BTN_JUMP = 1 << 2, BTN_SPRINT = 1 << 3,
     BTN_ENTER = 1 << 4, BTN_RELOAD = 1 << 5, BTN_NEXT = 1 << 6, BTN_PREV = 1 << 7,
     BTN_HORN = 1 << 8, BTN_MAP = 1 << 9, BTN_PAUSE = 1 << 10, BTN_CAM = 1 << 11,
-    BTN_RADIO = 1 << 12, BTN_CROUCH = 1 << 13,
+    BTN_RADIO = 1 << 12, BTN_CROUCH = 1 << 13, BTN_HEADLIGHT = 1 << 14, BTN_GARAGE = 1 << 15,
 };
 
 typedef struct {
@@ -40,6 +40,8 @@ typedef struct {
     Vector3 size;         // bounding box extents (full width, height, length)
     Vector3 seat;         // driver seat, model space
     float mass_kg;
+    BoundingBox bounds;
+    Vector3 lamp[2];
 } CarModel;
 // model space for cars: origin on the ground under the middle of the wheelbase, +z forward, +x is the car's left
 
@@ -116,9 +118,11 @@ typedef struct { Vector3 door, inside; float yaw; int kind; float robbed_at; } S
 extern Lane *lanes; extern int nlanes;
 extern WalkNode *walk; extern int nwalk;
 extern Shop *shops; extern int nshops;
-extern Vector3 hospital_pos, police_pos;
+extern Vector3 hospital_pos, police_pos, garage_pos;
 
 void world_build(uint32_t seed);
+Vector3 world_service_site(Vector3 area);
+bool hud_loading(const char *stage, int completed);
 void world_tick(float dt);                      // traffic lights
 int  light_state(int light);                    // 0 green, 1 yellow, 2 red, for traffic on that light
 bool walk_light_ok(int light);                  // pedestrians may cross
@@ -133,12 +137,15 @@ void world_draw(int pass);                      // called by render.c
 
 // ---- cars (car.c)
 
-#define MAX_CARS 96
-enum { AI_NONE, AI_PARKED, AI_TRAFFIC, AI_COP, AI_FLEE, AI_WRECK };
+#define ROAD_CARS 96
+#define PEER_CARS 104
+#define MAX_CARS 112
+enum { AI_NONE, AI_PARKED, AI_TRAFFIC, AI_COP, AI_FLEE, AI_WRECK, AI_NET, AI_NET_PLAYER };
 
 typedef struct {
     bool used;
     int model, ai;
+    uint32_t serial;
     Vector3 pos, vel;      // centre of mass, world
     Quaternion rot;
     Vector3 angvel;
@@ -154,6 +161,7 @@ typedef struct {
     int target;            // cop: ped they chase
     float ai_timer, stuck_s;
     bool siren, horn, lights;
+    uint8_t lights_mode;   // automatic, forced on, forced off
     float rpm;             // 0..1 for the engine sound
     float skid;            // 0..1 for tyre squeal
 } Car;
@@ -168,8 +176,12 @@ Vector3 car_fwd(const Car *c);
 float car_speed(const Car *c);          // signed, m/s along forward
 void cars_tick(float dt);
 void cars_draw(int pass);
+void cars_light_emit(void);
 int  car_near(Vector3 p, float r);      // closest car within r, or -1
 bool cars_push(Vector3 *p, float radius);  // keep a person out of car bodies, true on contact
+bool car_submerged(const Car *c);
+bool car_parking_clear(Vector3 pos, float yaw, int model);
+void world_bound(Vector3 *pos, Vector3 *vel, float margin);
 void car_drive_to(int c, Vector3 target, float speed_ms, bool reckless); // sets pedals/steer toward a point (cops, fleeing)
 
 // ---- people (ped.c). peds[0] is the player.
@@ -202,6 +214,7 @@ typedef struct {
 
 extern Ped peds[MAX_PEDS];
 extern Camera3D cam;
+extern int camera_distance_mode;
 void drone_cmd(const char *cmd, const float *v); // fixed or gliding camera for b-roll
 void debug_parse(const char *list);
 void debug_draw(void);
@@ -216,6 +229,7 @@ Vector3 ped_hand(const Ped *p);                      // right hand, world
 void ped_alarm(Vector3 p, float radius, int source); // gunshots, crashes, explosions: people nearby react
 void ped_play(int i, int anim);                      // one-shot action (punch, shoot, reload) over the current state
 void ped_remove(int i);
+void ped_reset_player(Vector3 pos);
 int  ped_at(Vector3 p, float r, int ignore);         // closest live ped within r, or -1
 
 // ---- combat (combat.c)
@@ -246,7 +260,7 @@ void cops_reset(void);
 
 // ---- jobs and missions (jobs.c, missions.c)
 
-enum { MK_MISSION, MK_TARGET, MK_SHOP, MK_RESPRAY, MK_EXPORT, MK_STASH, MK_COUNT };
+enum { MK_MISSION, MK_TARGET, MK_SHOP, MK_RESPRAY, MK_EXPORT, MK_STASH, MK_GARAGE, MK_COUNT };
 #define MAX_MARKERS 16
 
 void marker_set(int slot, Vector3 p, int kind);   // hud.c shows it on the radar, the map and as a beacon; kind < 0 clears
@@ -291,20 +305,38 @@ enum { S_PISTOL, S_SMG, S_SHOTGUN, S_EMPTY, S_RELOAD, S_PUNCH, S_HIT, S_CRASH_SM
 
 extern bool audio_offline;            // main.c sets it when recording: then only audio_render produces sound
 void audio_init(void);
+void audio_close(void);
 void sfx(int id, Vector3 p, float vol, float pitch);
 void voice(int id, Vector3 p, float vol, int ped);  // a spoken line; ped picks the voice (-1: the player's own)
 void audio_tick(float dt);                 // engines, sirens, fire, radio from game state
+void audio_set_paused(bool paused);
+extern int audio_volume;
+extern int vehicle_volume, effects_volume;
+extern int render_quality;
+extern bool show_fps;
+void display_toggle(void);
+void audio_service(void);
 void audio_render(float *out, int frames); // stereo interleaved, 44100 Hz; used live and by --record
 
 // ---- hud (hud.c)
 
 void hud_draw(int w, int h);
+enum { MENU_NONE, MENU_PLAY, MENU_TITLE, MENU_NEW, MENU_CONTINUE, MENU_SAVE, MENU_QUIT, MENU_ONLINE };
+extern bool continue_available, hud_visible;
+void hud_cheat_open(void);
+void cheat_apply(const char *code);
+void hud_navigation_tick(void);
+void hud_navigation_reset(void);
+void hud_prepare(void);
+int hud_menu_update(int w, int h, uint32_t seed);
+void hud_multiplayer_return(const char *notice);
+void hud_menu_reset(void);
 void hud_msg(const char *text, float secs);
 void hud_big(const char *text, float secs);  // centre screen, e.g. on death
 
 // ---- main.c
 
-enum { MODE_PLAY, MODE_DEAD, MODE_BUSTED, MODE_PAUSE, MODE_MAP };
+enum { MODE_PLAY, MODE_DEAD, MODE_BUSTED, MODE_PAUSE, MODE_MAP, MODE_TITLE };
 extern int mode;
 extern float game_s;        // seconds since start
 extern uint64_t ticks;

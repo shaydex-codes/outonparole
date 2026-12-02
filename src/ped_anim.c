@@ -1,6 +1,8 @@
 #include <math.h>
 #include <string.h>
 #include "ped.h"
+#include "city.h"
+#include "multi.h"
 
 #define CLIP_WALK_MS 1.2f
 #define CLIP_JOG_MS 3.0f
@@ -297,6 +299,7 @@ void rag_tick(int i)
                 if (x[k].y < gy) {
                     float fall = o[k].y - x[k].y;
                     x[k].y = gy;
+                    if (fall > 0) o[k].y = gy;
                     o[k].x += (x[k].x - o[k].x) * 0.35f;
                     o[k].z += (x[k].z - o[k].z) * 0.35f;
                     if (k < 2 && fall > 0.12f && v->hit_cd <= 0) {
@@ -402,19 +405,7 @@ static void getup_pose(int i, Quaternion *rot, Vector3 *hips)
     *hips = Vector3Lerp(v->gu_hips, ih, k);
 }
 
-// seated people ride the car as it is drawn, not as it was at the end of our tick
-static Matrix seat_xf(const Ped *p, const Priv *v)
-{
-    const Car *c = &cars[p->car];
-    const CarModel *m = &car_models[c->model];
-    Matrix xf = car_matrix(c);
-    Vector3 seat = Vector3Transform((Vector3){ m->seat.x, m->seat.y - SEAT_DROP, m->seat.z }, xf);
-    Vector3 at = Vector3Lerp(v->sit_from, seat, smooth(v->sit));
-    xf.m12 = at.x; xf.m13 = at.y; xf.m14 = at.z;
-    return xf;
-}
-
-// ---- building the pose every tick
+// ---- updating the placement and pose
 
 void ped_build(int i)
 {
@@ -422,6 +413,10 @@ void ped_build(int i)
     Ped *p = &peds[i];
     Priv *v = &pv[i];
     if (!ready) return;
+    if (p->state == PS_IN_CAR && p->car >= 0 && cars[p->car].used) {
+        v->ready = false;
+        return;
+    }
     Quaternion rot[MAX_BONES];
     Vector3 hips;
     Matrix xf;
@@ -429,14 +424,19 @@ void ped_build(int i)
         if (v->getup >= 0) getup_pose(i, rot, &hips); else rag_pose(i, rot, &hips);
         xf = MatrixIdentity();
     } else {
-        stand_pose(i, rot, &hips);
-        if (p->state == PS_IN_CAR && p->car >= 0 && cars[p->car].used) {
-            xf = seat_xf(p, v);
-        } else {
-            float s = v->scale;
-            xf = MatrixMultiply(MatrixMultiply(MatrixScale(s, s, s), MatrixRotateY(p->yaw)),
-                                MatrixTranslate(p->pos.x, p->pos.y, p->pos.z));
+        float s = v->scale;
+        xf = MatrixMultiply(MatrixMultiply(MatrixScale(s, s, s), MatrixRotateY(p->yaw)),
+                            MatrixTranslate(p->pos.x, p->pos.y, p->pos.z));
+        v->xf = xf;
+        // Keep transforms and animation clocks at 60 Hz. Distant civilian
+        // locomotion outside the shadow range can reuse its bone pose.
+        if (i != PLAYER && p->kind == PED_CIV && p->weapon == W_FIST && v->ready &&
+            p->blend >= 1 && v->shot < 0 && (p->state == PS_WALK || p->state == PS_IDLE) &&
+            (ticks + i) % 3 != 0) {
+            float dx = p->pos.x - cam.position.x, dz = p->pos.z - cam.position.z;
+            if (dx*dx + dz*dz > 55*55) return;
         }
+        stand_pose(i, rot, &hips);
     }
     pose_matrices(rot, hips, v->bones);
     v->xf = xf;
@@ -457,10 +457,34 @@ Vector3 ped_hand(const Ped *p)
     return Vector3Transform(bind_p[skel.hand_r], MatrixMultiply(pv[i].bones[skel.hand_r], pv[i].xf));
 }
 
+static void draw_peers(float maxd)
+{
+    if (!multi_playing) return;
+    for (int i = 0; i < NET_PLAYERS; i++) {
+        Vector3 pos; float yaw, phase; int anim; bool driving;
+        if (!multi_pose(i, &pos, &yaw, &anim, &phase, &driving) || driving ||
+            Vector3DistanceSqr(pos, cam.position) > maxd * maxd || !world_sphere_visible(pos, 3)) continue;
+        Quaternion rot[MAX_BONES];
+        Matrix bones[MAX_BONES];
+        Vector3 hips;
+        pose_sample(&clips[anim], phase, rot, &hips);
+        pose_matrices(rot, hips, bones);
+        const Ped *p = &peds[PLAYER];
+        Color pal[R_COUNT];
+        memcpy(pal, p->pal, sizeof pal);
+        static const Color tees[] = {{88,159,216,255}, {95,181,147,255}, {207,142,77,255}, {177,124,200,255}};
+        pal[R_SHIRT] = tees[i % 4];
+        Matrix xf = MatrixMultiply(MatrixRotateY(yaw), MatrixTranslate(pos.x, pos.y, pos.z));
+        draw_char(body_mesh[p->body], xf, bones, pal);
+        if (p->hair >= 0) draw_char(hair_mesh[p->hair], xf, bones, pal);
+    }
+}
+
 void peds_draw(int pass)
 {
     static const Matrix grip = { -1, 0, 0, 0.0f, 0, 0, 1, 0.07f, 0, 1, 0, 0, 0, 0, 0, 1 };
     float maxd = pass == PASS_SHADOW ? 55 : 150;
+    draw_peers(maxd);
     for (int i = 0; i < MAX_PEDS; i++) {
         Ped *p = &peds[i];
         Priv *v = &pv[i];
@@ -468,11 +492,8 @@ void peds_draw(int pass)
         Vector3 d = Vector3Subtract(p->pos, cam.position);
         float dist2 = d.x * d.x + d.z * d.z;
         if (dist2 > maxd * maxd) continue;
-        if (pass == PASS_MAIN && dist2 > 144) {
-            Vector3 f = Vector3Subtract(cam.target, cam.position);
-            if (d.x * f.x + d.z * f.z < 0) continue;
-        }
-        if (p->state == PS_IN_CAR && p->car >= 0 && cars[p->car].used) v->xf = seat_xf(p, v);
+        if (!world_sphere_visible(p->pos, 3.0f)) continue;
+        if (p->state == PS_IN_CAR && p->car >= 0 && cars[p->car].used) continue;
         draw_char(body_mesh[p->body], v->xf, v->bones, p->pal);
         if (p->hair >= 0) draw_char(hair_mesh[p->hair], v->xf, v->bones, p->pal);
         if (p->weapon != W_FIST && p->state != PS_IN_CAR && gun_mesh[p->weapon].vaoId) {

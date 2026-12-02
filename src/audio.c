@@ -2,6 +2,7 @@
 // and a city bed. everything is rendered in 64 frame blocks at 44100 Hz stereo float.
 #include <math.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "game.h"
@@ -16,7 +17,7 @@ extern const int voice_blob_len, voice_rate, sfx_plain, voice_clip_start[];
 #define BLK 64
 #define NVOICE 48
 #define RING 8192
-#define RING_TARGET 1600
+#define RING_TARGET 4096
 #define NENG 6
 #define TAU 6.2831853f
 
@@ -151,19 +152,23 @@ static int nclips, nplain_samples;
 
 float *ogg_decode(const unsigned char *blob, int len, int *n);
 int out_open(void (*fill)(float *out, unsigned frames));
+#ifndef __APPLE__
+void out_close(void);
+#endif
 
 static void load_bank(void)
 {
     int n1, n2;
     float *a = ogg_decode(sfx_blob, sfx_blob_len, &n1), *b = ogg_decode(voice_blob, voice_blob_len, &n2);
-    if (!a || !b) return;
-    bank = malloc(sizeof(float) * (n1 + n2));
-    memcpy(bank, a, sizeof(float) * n1);
-    memcpy(bank + n1, b, sizeof(float) * n2);
+    if (a && b) bank = malloc(sizeof(float) * ((size_t)n1 + n2));
+    if (bank) {
+        memcpy(bank, a, sizeof(float) * n1);
+        memcpy(bank + n1, b, sizeof(float) * n2);
+        nplain_samples = n1;
+        nclips = sfx_offsets[S_COUNT];
+    }
     free(a);
     free(b);
-    nplain_samples = n1;
-    nclips = sfx_offsets[S_COUNT];
 }
 
 static int clip_start(int c) { return c < sfx_plain ? sfx_clip_start[c] : nplain_samples + voice_clip_start[c - sfx_plain]; }
@@ -336,17 +341,22 @@ static Engine eng[MAX_CARS];
 
 static void engine_block(Engine *e, float *m)
 {
-    e->rpm += (e->rpm_t - e->rpm) * 0.06f;
-    e->load += (e->load_t - e->load) * 0.03f;
-    e->dop += (e->dop_t - e->dop) * 0.1f;
-    float crank_step = (800 + 5700 * e->rpm) / (60 * RATE) * e->dop;
+    float previous_rpm = e->rpm, previous_dop = e->dop;
+    e->rpm += (e->rpm_t - e->rpm) * 0.022f;
+    e->load += (e->load_t - e->load) * 0.025f;
+    e->dop += (e->dop_t - e->dop) * 0.045f;
+    float crank_step = (750 + 4850 * previous_rpm) / (60 * RATE) * previous_dop;
+    float step_delta = ((750 + 4850 * e->rpm) / (60 * RATE) * e->dop - crank_step) / BLK;
     float fire_step = crank_step * e->cyl * 0.5f;
-    float a_ex = lpcoef(520 + 1270 * e->rpm + 450 * e->load);
-    float a_in = lpcoef(850 + 1050 * e->rpm);
-    float level = 0.55f + 0.37f * (e->rpm + e->load);
+    float fire_delta = step_delta * e->cyl * 0.5f;
+    float a_ex = lpcoef(480 + 820 * e->rpm + 260 * e->load);
+    float a_in = lpcoef(650 + 400 * e->rpm);
+    float level = 0.62f + 0.22f * e->load;
     for (int i = 0; i < BLK; i++) {
+        crank_step += step_delta;
+        fire_step += fire_delta;
         e->ph += fire_step;
-        if (e->ph >= 1) { e->ph -= 1; e->amp = 1 + 0.12f * anoise(); }
+        if (e->ph >= 1) { e->ph -= 1; e->amp = 1 + 0.055f * anoise(); }
         e->crank += crank_step;
         if (e->crank >= 1) e->crank -= 1;
         // Smooth exhaust pulses fade to zero at each firing boundary.
@@ -354,8 +364,8 @@ static void engine_block(Engine *e, float *m)
         float pulse = q * q * q * (1.45f - e->ph);
         e->exhaust += a_ex * (pulse * e->amp - e->exhaust);
         e->intake += a_in * (anoise() - e->intake);
-        float y = e->exhaust * 1.55f + sinf(e->crank * TAU) * (0.17f + 0.05f * e->load)
-            + e->intake * (0.09f + 0.27f * e->load) * (0.28f + 0.72f * pulse);
+        float y = e->exhaust * 1.25f + sinf(e->crank * TAU) * (0.21f + 0.06f * e->load)
+            + e->intake * (0.04f + 0.13f * e->load) * (0.35f + 0.65f * pulse);
         e->dc += 0.003f * (y - e->dc);
         m[i] = (y - e->dc) * level;
     }
@@ -537,25 +547,33 @@ static float lim_g = 1;
 static bool primed;
 
 static float dc[2];
+int audio_volume = 10, vehicle_volume = 10, effects_volume = 10;
 
 static void make_block(float *dry)
 {
-    float wet[BLK] = { 0 }, m[BLK];
+    float wet[BLK] = { 0 }, motors[BLK * 2] = {0}, m[BLK];
+    static float vehicle_gain = 1, effects_gain = 1;
     memset(dry, 0, sizeof(float) * BLK * 2);
     ambience_block(dry);
     voices_block(dry, wet);
     for (int i = 0; i < MAX_CARS; i++) {
-        if (!idle(&eng[i].c)) { engine_block(&eng[i], m); put(&eng[i].c, m, dry); }
-        if (!idle(&sir[i].c)) { siren_block(&sir[i], m); put(&sir[i].c, m, dry); }
-        if (!idle(&skid[i].c)) { skid_block(&skid[i], m); put(&skid[i].c, m, dry); }
-        if (!idle(&horn[i].c)) { horn_block(&horn[i], m, 400 + 17 * (i % 5)); put(&horn[i].c, m, dry); }
-        if (!idle(&fire[i].c)) { fire_block(&fire[i], m); put(&fire[i].c, m, dry); }
+        if (!idle(&eng[i].c)) { engine_block(&eng[i], m); put(&eng[i].c, m, motors); }
+        if (!idle(&sir[i].c)) { siren_block(&sir[i], m); put(&sir[i].c, m, motors); }
+        if (!idle(&skid[i].c)) { skid_block(&skid[i], m); put(&skid[i].c, m, motors); }
+        if (!idle(&horn[i].c)) { horn_block(&horn[i], m, 400 + 17 * (i % 5)); put(&horn[i].c, m, motors); }
+        if (!idle(&fire[i].c)) { fire_block(&fire[i], m); put(&fire[i].c, m, motors); }
     }
     if (!idle(&rotor.c)) { rotor_block(&rotor, m); put(&rotor.c, m, dry); }
     reverb(wet, dry);
-    for (int i = 0; i < BLK * 2; i++) {      // dc blocker, ~20 Hz
-        dc[i & 1] += 0.0028f * (dry[i] - dc[i & 1]);
-        dry[i] -= dc[i & 1];
+    for (int i = 0; i < BLK; i++) {
+        vehicle_gain += (vehicle_volume * 0.1f - vehicle_gain) * 0.0015f;
+        effects_gain += (effects_volume * 0.1f - effects_gain) * 0.0015f;
+        for (int ch = 0; ch < 2; ch++) {
+            int k = i * 2 + ch;
+            float s = dry[k] * effects_gain + motors[k] * vehicle_gain;
+            dc[ch] += 0.0028f * (s - dc[ch]);
+            dry[k] = s - dc[ch];
+        }
     }
 }
 
@@ -573,11 +591,14 @@ static void produce(float *out)
     memcpy(raw_prev, raw_cur, sizeof raw_prev);
     make_block(raw_cur);
     const float master = 1.15f, ceil_ = 0.89f;
+    static float gain = 1;
     float d_prev = fminf(1, ceil_ / (peak_of(raw_prev) * master + 1e-9f));
     float d_next = fminf(1, ceil_ / (peak_of(raw_cur) * master + 1e-9f));
     float g_end = fminf(fminf(d_prev, d_next), lim_g + 0.0025f);
     for (int i = 0; i < BLK; i++) {
         float g = fminf(lim_g + (g_end - lim_g) * (i + 1) * (1.0f / BLK), d_prev);
+        gain += (audio_volume * 0.1f - gain) * 0.0015f;
+        g *= gain;
         out[i * 2] = Clamp(raw_prev[i * 2] * master * g, -1, 1);
         out[i * 2 + 1] = Clamp(raw_prev[i * 2 + 1] * master * g, -1, 1);
     }
@@ -603,22 +624,39 @@ void audio_render(float *out, int frames)
 
 static float ring[RING * 2];
 static atomic_uint ring_r, ring_w;
+static atomic_bool paused_audio;
+static atomic_uint audio_gaps;
 static bool live;
 
 static void pull(float *o, unsigned frames)
 {
+    static float gain, last_l, last_r, stream_gain;
+    static bool starved = true;
+    float target = atomic_load_explicit(&paused_audio, memory_order_relaxed) ? 0 : 1;
     unsigned r = atomic_load_explicit(&ring_r, memory_order_relaxed), w = atomic_load_explicit(&ring_w, memory_order_acquire);
     for (unsigned i = 0; i < frames; i++) {
+        gain += Clamp(target - gain, -0.0015f, 0.0015f);
         if (r != w) {
-            o[i * 2] = ring[(r & (RING - 1)) * 2];
-            o[i * 2 + 1] = ring[(r & (RING - 1)) * 2 + 1];
+            stream_gain = fminf(1, stream_gain + 0.008f);
+            last_l = Lerp(last_l, ring[(r & (RING - 1)) * 2], stream_gain);
+            last_r = Lerp(last_r, ring[(r & (RING - 1)) * 2 + 1], stream_gain);
             r++;
-        } else o[i * 2] = o[i * 2 + 1] = 0;
+            starved = false;
+        } else {
+            if (!starved && target > 0) atomic_fetch_add_explicit(&audio_gaps, 1, memory_order_relaxed);
+            starved = true;
+            stream_gain = 0;
+            last_l *= 0.985f; last_r *= 0.985f;
+            if (fabsf(last_l) < 1e-8f) last_l = 0;
+            if (fabsf(last_r) < 1e-8f) last_r = 0;
+        }
+        o[i * 2] = gain * last_l;
+        o[i * 2 + 1] = gain * last_r;
     }
     atomic_store_explicit(&ring_r, r, memory_order_release);
 }
 
-static void pump(void)
+static void fill_ring(void)
 {
     unsigned w = atomic_load_explicit(&ring_w, memory_order_relaxed);
     unsigned fill = w - atomic_load_explicit(&ring_r, memory_order_acquire);
@@ -632,6 +670,17 @@ static void pump(void)
     }
 }
 
+void audio_set_paused(bool paused)
+{
+    if (!paused && live && !audio_offline) fill_ring();
+    atomic_store_explicit(&paused_audio, paused, memory_order_release);
+}
+
+void audio_service(void)
+{
+    if (!audio_offline && live && !atomic_load_explicit(&paused_audio, memory_order_relaxed)) fill_ring();
+}
+
 void audio_init(void)
 {
     for (int i = 0; i < NVOICE; i++) voices[i].clip = -1;
@@ -640,6 +689,17 @@ void audio_init(void)
     if (audio_offline) return;
     arng ^= (uint32_t)(GetTime() * 1000) * 2654435761u | 1;
     live = out_open(pull);
+}
+
+void audio_close(void)
+{
+#ifndef __APPLE__
+    out_close();
+#endif
+    free(bank);
+    bank = NULL;
+    if (getenv("OOP_AUDIO_STATS"))
+        fprintf(stderr, "audio device %d, queue underruns %u\n", live, atomic_load(&audio_gaps));
 }
 
 // ---- per tick: aim every continuous source from game state
@@ -671,7 +731,7 @@ static int nearest(bool (*ok)(const Car *), int n, int *out)
     return cnt;
 }
 
-static bool has_driver(const Car *c) { return c->driver >= 0; }
+static bool has_driver(const Car *c) { return c->driver >= 0 && !car_submerged(c); }
 static bool has_siren(const Car *c) { return c->siren; }
 #define SKID_START 0.24f
 static bool is_skidding(const Car *c) { return c->skid > SKID_START; }
@@ -692,7 +752,7 @@ static void aim_cars(void)
     int n = nearest(has_driver, NENG, sel);
     bool have = false;
     for (int k = 0; k < n; k++) have |= sel[k] == pc;
-    if (pc >= 0 && !have) sel[n < NENG ? n++ : NENG - 1] = pc;
+    if (pc >= 0 && !have && !car_submerged(&cars[pc])) sel[n < NENG ? n++ : NENG - 1] = pc;
     for (int k = 0; k < n; k++) {
         Car *c = &cars[sel[k]];
         Engine *e = &eng[sel[k]];
@@ -701,8 +761,8 @@ static void aim_cars(void)
         e->load_t = Clamp(fabsf(c->throttle), 0, 1);
         e->dop_t = doppler(c->pos, c->vel);
         if (e->dop == 0) e->dop = e->dop_t;
-        if (sel[k] == pc) { aim_inside(&e->c, 0.6f, 5200); e->dop_t = 1; }
-        else aim(&e->c, c->pos, 4, 90, 0.7f);
+        if (sel[k] == pc) { aim_inside(&e->c, 0.53f, 2300); e->dop_t = 1; }
+        else aim(&e->c, c->pos, 4, 90, 0.55f);
     }
 
     mute(&rotor.c);
@@ -746,5 +806,4 @@ void audio_tick(float dt)
     aim_cars();
     float h = day_hours;
     amb.day_t = Clamp((h - 5) / 2, 0, 1) * Clamp((20 - h) / 2, 0, 1);
-    if (!audio_offline && live) pump();
 }

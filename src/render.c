@@ -15,22 +15,25 @@ Vector3 r_sun_col, r_amb_col, r_fog_col;
 float r_night;
 
 #define SH_SIZE 4096
+int render_quality = 2;
+static int shadow_size = SH_SIZE;
 #define SH_HALF 80.0f
 #define MSAA 4
 #define NB 6
+#define LIGHT_GRID 32
 
 // ---------------------------------------------------------------- shader plumbing
 
 enum { U_VP, U_MODEL, U_TINT, U_BONES, U_PAL, U_LVP, U_LDIR, U_LCOL, U_SUNDIR, U_MOONDIR, U_SUNGLOW, U_SKY,
        U_GND, U_TOP, U_HOR, U_FOG, U_FOGDEN, U_CAM, U_NIGHT, U_TIME, U_SHINFO, U_LIGHTS, U_LIGHTCOL,
-       U_NLIGHTS, U_LAMPS, U_NLAMPS, U_CELLS, U_INVVP, U_SRC, U_SRC2, U_TEXEL, U_EXPO, U_BLOOM, U_GRADE,
-       U_COUNT };
+       U_NLIGHTS, U_LAMPS, U_NLAMPS, U_CELLS, U_INVVP, U_SRC, U_SRC2, U_TEXEL, U_EXPO, U_BLOOM, U_GRADE, U_BEAM,
+       U_GRID_ORIGIN, U_COUNT };
 
 static const char *uname[U_COUNT] = {
     "uVP", "uModel", "uTint", "uBones", "uPal", "uLVP", "uLDir", "uLCol", "uSunDir", "uMoonDir", "uSunGlow",
     "uSky", "uGnd", "uTop", "uHor", "uFog", "uFogDen", "uCam", "uNight", "uTime", "uShInfo", "uLights",
     "uLightCol", "uNLights", "uLamps", "uNLamps", "uCells", "uInvVP", "uSrc", "uSrc2", "uTexel", "uExpo",
-    "uBloom", "uGrade",
+    "uBloom", "uGrade", "uBeam", "uGridOrigin",
 };
 
 typedef struct { GLuint id; GLint u[U_COUNT]; unsigned stamp; } Prog;
@@ -93,12 +96,14 @@ GLuint r_program(const char *vs, const char *fs)
 
 static Prog prog_make(const char *vs, const char *fs)
 {
+    hud_loading("Preparing renderer", 1);
     Prog p = { r_program(vs, fs) };
     glUseProgram(p.id);
     for (int i = 0; i < U_COUNT; i++) p.u[i] = glGetUniformLocation(p.id, uname[i]);
     glUniform1i(glGetUniformLocation(p.id, "uTex"), 0);
     glUniform1i(glGetUniformLocation(p.id, "uShadow"), 1);
     glUniform1i(glGetUniformLocation(p.id, "uSig"), 2);
+    glUniform1i(glGetUniformLocation(p.id, "uLightGrid"), 3);
     return p;
 }
 
@@ -110,6 +115,14 @@ static const char *VS_FULL = GLSL(
         vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
         vUV = p;
         gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+    });
+
+static const char *VS_SKY = GLSL(
+    out vec2 vUV;
+    void main() {
+        vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+        vUV = p;
+        gl_Position = vec4(p * 2.0 - 1.0, 1.0, 1.0);
     });
 
 static const char *VS_STATIC = GLSL(
@@ -174,7 +187,10 @@ static const char *FS_COMMON = GLSL(
     uniform sampler2DShadow uShadow;
     uniform vec4 uShInfo;
     uniform vec4 uLights[24]; uniform vec3 uLightCol[24]; uniform int uNLights;
+    uniform vec3 uBeam[24];
     uniform vec4 uLamps[32]; uniform int uNLamps;
+    uniform usampler2D uLightGrid;
+    uniform vec3 uGridOrigin;
 
     float hash12(vec2 p) {
         vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -205,35 +221,59 @@ static const char *FS_COMMON = GLSL(
         return c;
     }
     float shadow_at(vec3 p, vec3 n, float ndl) {
+        if (uShInfo.w < 0.5) return 1.0;
         float k = uShInfo.x;
         vec3 q = p + n * k * 1.8 + uLDir * k * 0.6;
         vec3 c = (uLVP * vec4(q, 1.0)).xyz * 0.5 + 0.5;
         if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
         float bias = (0.05 + 0.12 * (1.0 - ndl)) / uShInfo.y;
-        float s = 0.0;
-        for (int i = -1; i <= 1; i++)
-            for (int j = -1; j <= 1; j++)
-                s += texture(uShadow, vec3(c.xy + vec2(i, j) * uShInfo.z, c.z - bias));
-        s /= 9.0;
         float e = max(abs(c.x - 0.5), abs(c.y - 0.5)) * 2.0;
+        float s = texture(uShadow, vec3(c.xy, c.z - bias));
+        if (uShInfo.w > 1.5) {
+            for (int i = -1; i <= 1; i++)
+                for (int j = -1; j <= 1; j++)
+                    if (i != 0 || j != 0)
+                        s += texture(uShadow, vec3(c.xy + vec2(i, j) * uShInfo.z, c.z - bias));
+            s /= 9.0;
+        }
         return mix(s, 1.0, smoothstep(0.75, 1.0, e));
+    }
+    int first_light(uint bits) {
+        // The isolated low bit is an exact power of two; its IEEE exponent is the index.
+        return int((floatBitsToUint(float(bits & (0u - bits))) >> 23) & 255u) - 127;
     }
     vec3 dyn_lights(vec3 p, vec3 n) {
         vec3 c = vec3(0.0);
-        for (int i = 0; i < uNLights; i++) {
+        if (uNLights + uNLamps == 0) return c;
+        ivec2 tile = ivec2(floor((p.xz - uGridOrigin.xy) / uGridOrigin.z));
+        bool in_grid = all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(tile, ivec2(LIGHT_GRID)));
+        uvec2 masks = in_grid ? texelFetch(uLightGrid, tile, 0).rg : uvec2(0u);
+        uint bits = uNLights > 0 ? masks.r : 0u;
+        while (bits != 0u) {
+            int i = first_light(bits);
+            bits &= bits - 1u;
             vec3 d = uLights[i].xyz - p;
             float r = uLights[i].w, q = dot(d, d) / (r * r);
             if (q >= 1.0) continue;
+            vec3 incoming = d * inversesqrt(max(dot(d,d), 0.0001));
             float a = (1.0 - q) * (1.0 - q);
-            c += uLightCol[i] * a * (max(dot(n, normalize(d)), 0.0) * 0.85 + 0.15);
+            if (dot(uBeam[i], uBeam[i]) > 0.1)
+                a *= smoothstep(0.77, 0.95, dot(-incoming, uBeam[i]));
+            c += uLightCol[i] * a * (max(dot(n, incoming), 0.0) * 0.85 + 0.15);
         }
-        if (uNight > 0.01) {
-            for (int i = 0; i < uNLamps; i++) {
+        if (uNLamps > 0) {
+            bits = masks.g;
+            while (bits != 0u) {
+                int i = first_light(bits);
+                bits &= bits - 1u;
                 vec3 d = uLamps[i].xyz - p;
-                float r = uLamps[i].w, q = dot(d, d) / (r * r);
-                if (q >= 1.0) continue;
+                float q = dot(d, d) * (1.0 / 529.0);
+                if (q >= 1.0 || d.y <= 0.0) continue;
                 float a = (1.0 - q) * (1.0 - q) / (1.0 + q * 3.0);
-                c += vec3(1.0, 0.65, 0.32) * 3.0 * uNight * a * (max(dot(n, normalize(d)), 0.0) * 0.8 + 0.2);
+                vec3 incoming = d * inversesqrt(max(dot(d,d), 0.001));
+                a *= smoothstep(0.08, 0.37, incoming.y);
+                c += vec3(1.0, 0.52, 0.16) * 3.6 * uNight * a * uLamps[i].w *
+                    (max(dot(n, incoming), 0.0) * 0.8 + 0.2);
             }
         }
         // Compress overlapping light pools before material shading, preserving their hue.
@@ -242,8 +282,8 @@ static const char *FS_COMMON = GLSL(
     vec3 apply_fog(vec3 c, vec3 p) {
         vec3 v = p - uCam;
         float d = length(v);
-        float f = 1.0 - exp(-d * uFogDen * exp(-max(p.y, 0.0) * 0.0045));
-        vec3 fc = uFog + uSunGlow * 0.5 * pow(max(dot(v / d, uSunDir), 0.0), 8.0);
+        float f = 1.0 - exp(-max(d - 20.0, 0.0) * uFogDen * exp(-max(p.y, 0.0) * 0.0045));
+        vec3 fc = uFog + uSunGlow * 0.5 * pow(max(dot(v / max(d, 0.001), uSunDir), 0.0), 8.0);
         return mix(c, fc, f);
     });
 
@@ -261,7 +301,7 @@ static const char *FS_WORLD = GLSL(
         float ca = 1.0;
         if (cut) {
             ca = clamp((t.a - 0.5) / max(fwidth(t.a), 0.0001) + 0.5, 0.0, 1.0);
-            if (ca <= 0.0) discard;
+            if (ca <= 0.0 || (uShInfo.z < 0.0 && t.a < 0.5)) discard;
         }
         vec3 V = uCam - vPos;
         float dist = length(V);
@@ -275,8 +315,10 @@ static const char *FS_WORLD = GLSL(
             alb = mix(alb, g, smoothstep(0.42, 0.58, vSeed + (dn - 0.5) * 0.7));
         }
         vec2 duv = abs(N.y) > 0.6 ? vPos.xz : (abs(N.x) > abs(N.z) ? vPos.zy : vPos.xy);
-        float dt = texture(uTex, vec3(duv * 0.6, float(L_DETAIL))).r;
-        alb *= mix(1.0, dt * 2.0, 0.3 * (1.0 - smoothstep(25.0, 110.0, dist)));
+        if (dist < 110.0) {
+            float dt = texture(uTex, vec3(duv * 0.6, float(L_DETAIL))).r;
+            alb *= mix(1.0, dt * 2.0, 0.3 * (1.0 - smoothstep(25.0, 110.0, dist)));
+        }
 
         if (ly == L_GRASS || ly == L_SAND || ly == L_ASPHALT || ly == L_SIDEWALK || ly == L_QUAY) {
             float mv = vnoise(vPos.xz * 0.045) * 0.6 + vnoise(vPos.xz * 0.17 + 7.0) * 0.4;
@@ -295,15 +337,16 @@ static const char *FS_WORLD = GLSL(
 
         if ((fl & 1) != 0) {
             vec2 cell = floor(vUV * uCells[ly]);
-            float h = hash12(cell + vec2(vSeed * 1.37, vSeed * 0.71));
+            float seed = floor(vSeed + 0.5);
+            float h = hash12(cell + vec2(seed * 1.37, seed * 0.71));
             float glass = t.a;
             float fr = pow(1.0 - max(dot(N, V), 0.0), 4.0);
             vec3 r = sky_grad(reflect(-V, N));
             alb *= 1.0 + glass * (h - 0.5) * 0.5;
             emis += r * glass * (0.06 + 0.4 * fr) * (1.0 - uNight * 0.8);
-            float on = step(h, 0.4 * uNight);
+            float on = smoothstep(h, h + 0.06, 0.4 * uNight);
             vec3 wc = h2c(fract(h * 9.7));
-            float lvl = 0.12 + 0.38 * fract(h * 13.1);
+            float lvl = 0.10 + 0.30 * fract(h * 13.1);
             emis += on * glass * wc * lvl;
             alb *= 1.0 - on * glass * 0.7;
         }
@@ -324,7 +367,8 @@ static const char *FS_WORLD = GLSL(
             int st = int(texelFetch(uSig, ivec2(g, 0), 0).r * 255.0 + 0.5);
             bool on = (lamp == 0 && st == 2) || (lamp == 1 && st == 1) || (lamp == 2 && st == 0);
             vec3 lc = lamp == 0 ? vec3(5.0, 0.25, 0.15) : (lamp == 1 ? vec3(5.0, 3.0, 0.2) : vec3(0.3, 5.0, 1.8));
-            col = on ? lc : vec3(0.015);
+            float lens = 1.0 - smoothstep(0.31, 0.50, length(vUV - 0.5));
+            col = on ? lc * (0.12 + lens * mix(0.52, 1.0, uNight)) : vec3(0.015);
         }
         oCol = vec4(apply_fog(col, vPos), ca);
     });
@@ -402,10 +446,10 @@ static const char *VS_MESH = GLSL(
     layout(location = 2) in vec3 aN;
     layout(location = 3) in vec4 aCol;
     uniform mat4 uVP, uModel;
-    out vec3 vPos; out vec3 vN; out vec4 vCol;
+    out vec3 vPos; out vec3 vN; out vec4 vCol; flat out float vMat;
     void main() {
         vec4 w = uModel * vec4(aPos, 1.0);
-        vPos = w.xyz; vN = mat3(uModel) * aN; vCol = aCol;
+        vPos = w.xyz; vN = mat3(uModel) * aN; vCol = aCol; vMat = aCol.a;
         gl_Position = uVP * w;
     });
 
@@ -427,11 +471,11 @@ static const char *VS_SKIN = GLSL(
     });
 
 static const char *FS_CAR = GLSL(
-    in vec3 vPos; in vec3 vN; in vec4 vCol;
+    in vec3 vPos; in vec3 vN; in vec4 vCol; flat in float vMat;
     out vec4 oCol;
     uniform vec4 uTint;
     void main() {
-        int m = int(vCol.a * 255.0 + 0.5), flags = int(uTint.a * 255.0 + 0.5);
+        int m = int(vMat * 255.0 + 0.5), flags = int(uTint.a * 255.0 + 0.5);
         vec3 V = normalize(uCam - vPos);
         vec3 N = normalize(vN);
         if (dot(N, V) < 0.0) N = -N;
@@ -441,8 +485,15 @@ static const char *FS_CAR = GLSL(
         float refl = 0.02, spec = 0.0, rough = 40.0;
         float nv = max(dot(N, V), 0.0);
         float fr = 0.04 + 0.96 * pow(clamp(1.0 - nv, 0.0, 1.0), 5.0);
-        if (m >= 224) { alb = pow(max(uTint.rgb, vec3(1e-4)), vec3(2.2)) * pow(max(lum, 0.0), 0.4); refl = fr * 0.85 + 0.03; spec = 1.0; rough = 140.0; }
-        else if (m >= 96 && m < 160) { alb = vec3(0.012, 0.016, 0.02); refl = 0.18 + 0.8 * fr; spec = 1.0; rough = 220.0; }
+        if (m >= 224) {
+            // Linear paint reflectance leaves room for highlights on light colors.
+            vec3 paint = pow(max(uTint.rgb, vec3(0.0)), vec3(2.2));
+            alb = (0.016 + 0.57 * paint) * mix(0.46, 1.0, sqrt(lum));
+            refl = 0.026 + fr * 0.42;
+            spec = 0.68;
+            rough = 62.0;
+        }
+        else if (m >= 96 && m < 160) { alb = vec3(0.012, 0.016, 0.02); refl = 0.15 + 0.65 * fr; spec = 0.9; rough = 170.0; }
         else if (m >= 160) {
             bool red = base.r > base.b;
             float ph = fract(uTime * 2.6 + (red ? 0.0 : 0.5));
@@ -451,8 +502,8 @@ static const char *FS_CAR = GLSL(
             alb *= 0.2;
         }
         else if (m >= 48) {
-            float lit = max(uNight, (flags & 1) != 0 ? 0.35 : 0.0);
-            emis = mix(vec3(1.0, 0.93, 0.78) * 0.35, vec3(0.9, 0.55, 0.26), lit);
+            float lit = (flags & 1) != 0 ? mix(2.25, 1.05, uNight) : 0.035;
+            emis = vec3(1.0, 0.87, 0.68) * lit;
             alb = base * 0.5;
         }
         else if (m >= 16) {
@@ -599,7 +650,8 @@ static const char *FS_COMPOSE = GLSL(
     vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
     vec3 enc(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
     void main() {
-        vec3 c = texture(uSrc, vUV).rgb * uExpo + texture(uSrc2, vUV).rgb * uBloom;
+        vec3 c = texture(uSrc, vUV).rgb * uExpo;
+        if (uBloom > 0.0) c += texture(uSrc2, vUV).rgb * uBloom;
         if (any(isnan(c))) c = vec3(0.0);
         c = aces(c);
         float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -654,7 +706,7 @@ static int cur_pass = PASS_MAIN;
 static unsigned stamp = 1;
 static GLuint cur_prog;
 
-typedef struct { Vector3 p, c; float r; } Lt;
+typedef struct { Vector3 p, c; float r; Vector3 dir; } Lt;
 static Lt lt_next[MAX_LIGHTS * 3];
 static int n_next;
 
@@ -664,6 +716,7 @@ static struct {
     float fogden, night, time, shinfo[4], expo, bloom, grade[4];
     int nl, nlamps;
     float lights[MAX_LIGHTS * 4], lcols[MAX_LIGHTS * 3], lamps[32 * 4];
+    Vector3 beam[MAX_LIGHTS];
 } S;
 
 void light_add(Vector3 p, Vector3 rgb, float radius)
@@ -671,6 +724,21 @@ void light_add(Vector3 p, Vector3 rgb, float radius)
     for (int i = 0; i < n_next; i++)
         if (Vector3DistanceSqr(lt_next[i].p, p) < 0.01f) return;
     if (n_next < MAX_LIGHTS * 3) lt_next[n_next++] = (Lt){ p, rgb, radius };
+}
+
+void light_beam(Vector3 p, Vector3 dir, Vector3 rgb, float radius)
+{
+    if (n_next < MAX_LIGHTS * 3) lt_next[n_next++] = (Lt){p, rgb, radius, dir};
+}
+
+static GLuint light_grid_tex;
+static float grid_x, grid_z, grid_cell;
+static Vector4 frame_lamps[32];
+
+const Vector4 *render_lamps(int *count)
+{
+    *count = S.nlamps;
+    return frame_lamps;
 }
 
 static void use(Prog *p)
@@ -690,9 +758,11 @@ static void use(Prog *p)
     if (p->u[U_SHINFO] >= 0) glUniform4fv(p->u[U_SHINFO], 1, S.shinfo);
     if (p->u[U_LIGHTS] >= 0) glUniform4fv(p->u[U_LIGHTS], MAX_LIGHTS, S.lights);
     if (p->u[U_LIGHTCOL] >= 0) glUniform3fv(p->u[U_LIGHTCOL], MAX_LIGHTS, S.lcols);
+    if (p->u[U_BEAM] >= 0) glUniform3fv(p->u[U_BEAM], S.nl, (const float *)S.beam);
     if (p->u[U_NLIGHTS] >= 0) glUniform1i(p->u[U_NLIGHTS], S.nl);
     if (p->u[U_LAMPS] >= 0) glUniform4fv(p->u[U_LAMPS], 32, S.lamps);
     if (p->u[U_NLAMPS] >= 0) glUniform1i(p->u[U_NLAMPS], S.nlamps);
+    if (p->u[U_GRID_ORIGIN] >= 0) glUniform3f(p->u[U_GRID_ORIGIN], grid_x, grid_z, grid_cell);
     if (p->u[U_CELLS] >= 0) glUniform2fv(p->u[U_CELLS], L_COUNT, (float *)layer_cells);
 }
 
@@ -734,11 +804,15 @@ static void make_targets(int w, int h)
     glBindFramebuffer(GL_FRAMEBUFFER, T.msaa_fbo);
     glGenRenderbuffers(1, &T.msaa_col);
     glBindRenderbuffer(GL_RENDERBUFFER, T.msaa_col);
-    glRenderbufferStorageMultisample(GL_RENDERBUFFER, MSAA, GL_RGBA16F, w, h);
+    int samples = 1 << render_quality;
+    GLint maximum;
+    glGetIntegerv(GL_MAX_SAMPLES, &maximum);
+    if (samples > maximum) samples = maximum;
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_RGBA16F, w, h);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, T.msaa_col);
     glGenRenderbuffers(1, &T.msaa_depth);
     glBindRenderbuffer(GL_RENDERBUFFER, T.msaa_depth);
-    glRenderbufferStorageMultisample(GL_RENDERBUFFER, MSAA, GL_DEPTH_COMPONENT24, w, h);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT24, w, h);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, T.msaa_depth);
     fbo_check("msaa");
 
@@ -790,11 +864,11 @@ static void make_shadow_map(void)
 void render_init(void)
 {
     int n = snprintf(prelude, sizeof prelude,
-        "#version 330 core\nconst int L_PALM = %d, L_LEAF = %d, L_GRASS = %d, L_DETAIL = %d, L_SAND = %d, L_ASPHALT = %d, L_SIDEWALK = %d, L_QUAY = %d;\n",
-        L_PALM, L_LEAF, L_GRASS, L_DETAIL, L_SAND, L_ASPHALT, L_SIDEWALK, L_QUAY);
+        "#version 330 core\nconst int LIGHT_GRID = %d;\nconst int L_PALM = %d, L_LEAF = %d, L_GRASS = %d, L_DETAIL = %d, L_SAND = %d, L_ASPHALT = %d, L_SIDEWALK = %d, L_QUAY = %d;\n",
+        LIGHT_GRID, L_PALM, L_LEAF, L_GRASS, L_DETAIL, L_SAND, L_ASPHALT, L_SIDEWALK, L_QUAY);
     (void)n;
 
-    static char fs_world[16384], fs_glass[4096], fs_water[8192];
+    static char fs_world[16384], fs_glass[8192], fs_water[8192];
     char common[8192];
     snprintf(common, sizeof common, "%s", FS_COMMON);
     snprintf(fs_world, sizeof fs_world, "%s%s%s", common, FS_WORLD_FIX, FS_WORLD);
@@ -812,7 +886,7 @@ void render_init(void)
     pr_car = prog_make(VS_MESH, fs_car);
     pr_prop = prog_make(VS_MESH, fs_prop);
     pr_char = prog_make(VS_SKIN, fs_char);
-    pr_sky = prog_make(VS_FULL, fs_sky);
+    pr_sky = prog_make(VS_SKY, fs_sky);
     pr_shw = prog_make(VS_SHADOW_STATIC, FS_SHADOW_STATIC);
     pr_shmesh = prog_make(VS_SHADOW_MESH, FS_EMPTY);
     pr_shskin = prog_make(VS_SHADOW_SKIN, FS_EMPTY);
@@ -824,6 +898,7 @@ void render_init(void)
 
     glGenVertexArrays(1, &vao_empty);
     make_shadow_map();
+    light_grid_tex = make_tex(LIGHT_GRID, LIGHT_GRID, GL_RG32UI, GL_RG_INTEGER, GL_UNSIGNED_INT, GL_NEAREST);
 }
 
 // ---------------------------------------------------------------- per frame scene
@@ -870,11 +945,11 @@ static void scene_colors(float e)
         float l = skyAmb.x * 0.3f + skyAmb.y * 0.59f + skyAmb.z * 0.11f;
         skyAmb = Vector3Scale(mixv(skyAmb, (Vector3){ l, l, l }, 0.3f), 1.5f);
     }
-    Vector3 nightAmb = { 0.022f, 0.036f, 0.075f };
+    Vector3 nightAmb = { 0.027f, 0.039f, 0.066f };
     S.sky = mixv(nightAmb, skyAmb, day);
     S.gnd = mixv((Vector3){ 0.012f, 0.016f, 0.03f }, Vector3Add(Vector3Scale(S.hor, 0.3f), (Vector3){ 0.14f, 0.12f, 0.1f }), day);
     S.fog = mixv(S.hor, Vector3Scale(S.hor, 0.9f), 0.5f);
-    S.fogden = Lerp(0.00048f, 0.0009f, 1 - day);
+    S.fogden = Lerp(0.00062f, 0.00102f, 1 - day);
     S.night = 1 - smooth(-0.14f, 0.1f, e);
     S.expo = 0.66f + 1.45f * powf(1 - smooth(-0.1f, 0.35f, e), 1.3f);
     S.bloom = Lerp(0.14f, 0.006f, S.night);
@@ -891,13 +966,16 @@ static void shadow_matrix(Vector3 center)
     Vector3 ld = S.ldir;
     if (ld.y > 0.97f) ld = Vector3Normalize((Vector3){ ld.x, 0.97f, ld.z + 0.1f });
     Matrix lv = MatrixLookAt(Vector3Scale(ld, 300), (Vector3){ 0 }, up);
-    float texel = 2 * SH_HALF / SH_SIZE;
+    float half = render_quality == 2 ? SH_HALF : 55;
+    float texel = 2 * half / shadow_size;
     Vector3 c = Vector3Transform(center, lv);
     c.x = floorf(c.x / texel) * texel;
     c.y = floorf(c.y / texel) * texel;
-    Matrix o = MatrixOrtho(c.x - SH_HALF, c.x + SH_HALF, c.y - SH_HALF, c.y + SH_HALF, -c.z - 400, -c.z + 400);
+    Matrix o = MatrixOrtho(c.x - half, c.x + half, c.y - half, c.y + half, -c.z - 400, -c.z + 400);
     S.lvp = MatrixMultiply(lv, o);
-    S.shinfo[0] = texel; S.shinfo[1] = 800; S.shinfo[2] = 1.0f / SH_SIZE; S.shinfo[3] = 1;
+    S.shinfo[0] = texel; S.shinfo[1] = 800;
+    S.shinfo[2] = (render_quality ? 1.0f : -1.0f) / shadow_size;
+    S.shinfo[3] = render_quality;
 }
 
 static void collect_lights(void)
@@ -922,16 +1000,15 @@ static void collect_lights(void)
         }
         used[best] = true;
         int k = S.nl++;
+        S.beam[k] = c[best].dir;
         S.lights[k * 4 + 0] = c[best].p.x; S.lights[k * 4 + 1] = c[best].p.y;
         S.lights[k * 4 + 2] = c[best].p.z; S.lights[k * 4 + 3] = c[best].r;
         S.lcols[k * 3 + 0] = c[best].c.x; S.lcols[k * 3 + 1] = c[best].c.y; S.lcols[k * 3 + 2] = c[best].c.z;
     }
     S.nlamps = 0;
     if (S.night > 0.02f) {
-        Vector4 lp[32];
-        int nl = world_lamps(S.cam, lp, 32);
-        for (int i = 0; i < nl; i++) memcpy(&S.lamps[i * 4], &lp[i], sizeof(Vector4));
-        S.nlamps = nl;
+        S.nlamps = world_lamps(S.cam, frame_lamps, 16 + render_quality * 8);
+        memcpy(S.lamps, frame_lamps, S.nlamps * sizeof *frame_lamps);
     }
 }
 
@@ -939,6 +1016,39 @@ static void fullscreen(void)
 {
     glBindVertexArray(vao_empty);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static void upload_light_grid(void)
+{
+    uint32_t mask[LIGHT_GRID][LIGHT_GRID][2] = {0};
+    // Include the full influence bounds, even for beams that reach beyond nearby lamps.
+    float lo_x = S.cam.x - 144, hi_x = S.cam.x + 144;
+    float lo_z = S.cam.z - 144, hi_z = S.cam.z + 144;
+    for (int i = 0; i < S.nl; i++) {
+        const float *light = &S.lights[i * 4];
+        lo_x = fminf(lo_x, light[0] - light[3]);
+        hi_x = fmaxf(hi_x, light[0] + light[3]);
+        lo_z = fminf(lo_z, light[2] - light[3]);
+        hi_z = fmaxf(hi_z, light[2] + light[3]);
+    }
+    grid_x = lo_x;
+    grid_z = lo_z;
+    grid_cell = fmaxf(hi_x - lo_x, hi_z - lo_z) / LIGHT_GRID;
+    for (int group = 0; group < 2; group++) {
+        int n = group ? S.nlamps : S.nl;
+        for (int i = 0; i < n; i++) {
+            const float *light = &(group ? S.lamps : S.lights)[i * 4];
+            if (group && light[3] <= 0) continue;
+            float r = group ? 23 : light[3];
+            int x0 = (int)fmaxf(0, floorf((light[0] - grid_x - r) / grid_cell));
+            int x1 = (int)fminf(LIGHT_GRID - 1, (light[0] - grid_x + r) / grid_cell);
+            int z0 = (int)fmaxf(0, floorf((light[2] - grid_z - r) / grid_cell));
+            int z1 = (int)fminf(LIGHT_GRID - 1, (light[2] - grid_z + r) / grid_cell);
+            for (int z = z0; z <= z1; z++)
+                for (int x = x0; x <= x1; x++) mask[z][x][group] |= UINT32_C(1) << i;
+        }
+    }
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, LIGHT_GRID, LIGHT_GRID, GL_RG_INTEGER, GL_UNSIGNED_INT, mask);
 }
 
 static void bind_scene_textures(void)
@@ -949,6 +1059,9 @@ static void bind_scene_textures(void)
     glBindTexture(GL_TEXTURE_2D, shadow_tex);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, sig_tex);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, light_grid_tex);
+    if (S.nlamps || S.nl) upload_light_grid();
     glActiveTexture(GL_TEXTURE0);
 }
 
@@ -959,7 +1072,8 @@ static void post(GLuint out_fbo, const GLint *vp)
     glDisable(GL_CULL_FACE);
     stamp++;
     // bloom pyramid
-    for (int i = 0; i < NB; i++) {
+    int levels = render_quality == 2 ? NB : render_quality == 1 ? 3 : 0;
+    for (int i = 0; i < levels; i++) {
         Prog *p = i == 0 ? &pr_bright : &pr_down;
         use(p);
         glBindFramebuffer(GL_FRAMEBUFFER, T.b_fbo[i]);
@@ -974,7 +1088,7 @@ static void post(GLuint out_fbo, const GLint *vp)
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE);
     use(&pr_up);
-    for (int i = NB - 2; i >= 0; i--) {
+    for (int i = levels - 2; i >= 0; i--) {
         glBindFramebuffer(GL_FRAMEBUFFER, T.b_fbo[i]);
         glViewport(0, 0, T.bw[i], T.bh[i]);
         glBindTexture(GL_TEXTURE_2D, T.b_tex[i + 1]);
@@ -984,8 +1098,9 @@ static void post(GLuint out_fbo, const GLint *vp)
     }
     glDisable(GL_BLEND);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, T.ldr_fbo);
-    glViewport(0, 0, T.w, T.h);
+    glBindFramebuffer(GL_FRAMEBUFFER, levels ? T.ldr_fbo : out_fbo);
+    if (levels) glViewport(0, 0, T.w, T.h);
+    else glViewport(vp[0], vp[1], vp[2], vp[3]);
     use(&pr_compose);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, T.res_tex);
@@ -994,9 +1109,10 @@ static void post(GLuint out_fbo, const GLint *vp)
     glUniform1i(pr_compose.u[U_SRC], 0);
     glUniform1i(pr_compose.u[U_SRC2], 1);
     glUniform1f(pr_compose.u[U_EXPO], S.expo);
-    glUniform1f(pr_compose.u[U_BLOOM], S.bloom);
+    glUniform1f(pr_compose.u[U_BLOOM], levels ? S.bloom : 0);
     glUniform4fv(pr_compose.u[U_GRADE], 1, S.grade);
     fullscreen();
+    if (!levels) return;
 
     glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
     glViewport(vp[0], vp[1], vp[2], vp[3]);
@@ -1017,7 +1133,16 @@ void render_frame(int w, int h)
     GLint fbo, vp[4];
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
     glGetIntegerv(GL_VIEWPORT, vp);
-    if (w != T.w || h != T.h) make_targets(w, h);
+    static int last_quality = -1;
+    if (w != T.w || h != T.h || render_quality != last_quality) make_targets(w, h);
+    last_quality = render_quality;
+    int desired = 1024 << render_quality;
+    if (desired != shadow_size) {
+        shadow_size = desired;
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, shadow_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, shadow_size, shadow_size, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+    }
 
     // camera, with shake
     float sh = fx_shake_amount();
@@ -1041,9 +1166,11 @@ void render_frame(int w, int h)
     S.cam = eye;
     S.time = tt;
     scene_colors(sun_dir.y);
-    Vector3 center = Vector3Add(eye, Vector3Scale(fwd, 55.0f));
-    center.y = Clamp(center.y - fwd.y * 0, 0, 40);
+    const Ped *p = &peds[PLAYER];
+    Vector3 center = p->car >= 0 && cars[p->car].used ? cars[p->car].pos : p->pos;
+    center.y = Clamp(center.y, 0, 40);
     shadow_matrix(center);
+    cars_light_emit();
     collect_lights();
 
     stamp++;
@@ -1051,11 +1178,11 @@ void render_frame(int w, int h)
     world_frame();
 
     // shadow pass
-    bool shadows = S.lcol.x + S.lcol.y + S.lcol.z > 0.02f;
+    bool shadows = render_quality > 0 && S.lcol.x + S.lcol.y + S.lcol.z > 0.02f;
     if (shadows) {
         cur_pass = PASS_SHADOW;
         glBindFramebuffer(GL_FRAMEBUFFER, shadow_fbo);
-        glViewport(0, 0, SH_SIZE, SH_SIZE);
+        glViewport(0, 0, shadow_size, shadow_size);
         glClear(GL_DEPTH_BUFFER_BIT);
         glEnable(GL_DEPTH_TEST);
         glDepthMask(GL_TRUE);
@@ -1065,17 +1192,14 @@ void render_frame(int w, int h)
         glPolygonOffset(2.0f, 4.0f);
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         use(&pr_shw);
-        world_cull(S.lvp, center, SH_HALF * 1.6f);
+        world_cull(S.lvp, center, render_quality == 2 ? SH_HALF * 1.6f : 88);
         world_draw_part(GEO_SOLID);
         cars_draw(PASS_SHADOW);
         peds_draw(PASS_SHADOW);
         cops_draw(PASS_SHADOW);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDisable(GL_POLYGON_OFFSET_FILL);
-    } else {
-        glBindFramebuffer(GL_FRAMEBUFFER, shadow_fbo);
-        glClear(GL_DEPTH_BUFFER_BIT);
-    }
+    } else S.shinfo[3] = 0;
 
     // main pass
     cur_pass = PASS_MAIN;
@@ -1083,19 +1207,15 @@ void render_frame(int w, int h)
     glBindFramebuffer(GL_FRAMEBUFFER, T.msaa_fbo);
     glViewport(0, 0, w, h);
     glClearColor(0, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glClear(GL_DEPTH_BUFFER_BIT); // the sky writes every color sample
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDepthMask(GL_FALSE);
-    use(&pr_sky);
-    fullscreen();
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
 
     world_cull(r_vp, eye, 1e9f);
-    glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    if (render_quality) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     use(&pr_world);
     world_draw_part(GEO_GROUND);
     world_draw_part(GEO_SOLID);
@@ -1105,9 +1225,11 @@ void render_frame(int w, int h)
     pickups_draw(PASS_MAIN);
     cops_draw(PASS_MAIN);
 
+    glDepthMask(GL_FALSE);
+    use(&pr_sky);
+    fullscreen();
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    glDepthMask(GL_FALSE);
     use(&pr_water);
     world_draw_part(GEO_WATER);
     use(&pr_glass);

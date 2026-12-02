@@ -343,7 +343,7 @@ static void leave_car(int i, bool panic)
 
 void ped_exit_car(int i, bool panic)
 {
-    if (i > 0 && i < MAX_PEDS && peds[i].used && peds[i].car >= 0 && cars[peds[i].car].used) leave_car(i, panic);
+    if (i >= 0 && i < MAX_PEDS && peds[i].used && peds[i].car >= 0 && cars[peds[i].car].used) leave_car(i, panic);
 }
 
 static void jack(int d, int ci)
@@ -374,7 +374,10 @@ static void board(int i)
     Ped *p = &peds[i];
     Priv *v = &pv[i];
     int ci = v->enter_car;
-    if (ci < 0 || !cars[ci].used || cars[ci].health <= 0) { p->state = PS_IDLE; return; }
+    if (ci < 0 || !cars[ci].used || cars[ci].health <= 0 || car_submerged(&cars[ci])) {
+        p->state = PS_IDLE;
+        return;
+    }
     Car *c = &cars[ci];
     int d = c->driver;
     if (d >= 0 && d != i && peds[d].used) {
@@ -398,7 +401,8 @@ static void try_enter(int i)
     Ped *p = &peds[i];
     Priv *v = &pv[i];
     int ci = car_near(p->pos, DOOR_REACH_M);
-    if (ci < 0 || !cars[ci].used || cars[ci].health <= 0 || fabsf(car_speed(&cars[ci])) > 9) return;
+    if (ci < 0 || !cars[ci].used || car_submerged(&cars[ci]) ||
+        cars[ci].health <= 0 || fabsf(car_speed(&cars[ci])) > 9) return;
     const CarModel *m = &car_models[cars[ci].model];
     float hw = m->size.x * 0.5f, hl = m->size.z * 0.5f, sx = m->seat.x >= 0 ? 1 : -1;
     Vector3 lp = Vector3Transform(p->pos, MatrixInvert(car_matrix(&cars[ci])));
@@ -473,36 +477,42 @@ static void player_foot(const Input *in, float dt)
     float mag = fminf(1, hypotf(in->mx, in->my));
     Vector3 fwd = { sinf(cam_yaw), 0, cosf(cam_yaw) }, right = { -cosf(cam_yaw), 0, sinf(cam_yaw) };
     Vector3 wish = Vector3Add(Vector3Scale(fwd, in->my), Vector3Scale(right, in->mx));
-    if (Vector3Length(wish) > 1) wish = Vector3Normalize(wish);
 
     float want_speed = 0;
     bool sprint = false;
     if (mag > 0.1f) {
-        if (v->crouch) want_speed = SPEED_CROUCH;
-        else if (p->aiming) want_speed = SPEED_AIM;
+        if (v->crouch) want_speed = SPEED_CROUCH * mag;
+        else if (p->aiming) want_speed = SPEED_AIM * mag;
         else if ((in->held & BTN_SPRINT) && mag > 0.5f) { want_speed = SPEED_SPRINT; sprint = true; }
-        else if (mag < 0.6f) want_speed = SPEED_WALK * (mag / 0.6f);
-        else want_speed = SPEED_JOG;
+        else if (mag < 0.6f) want_speed = SPEED_WALK * (mag - 0.1f) * 2;
+        else want_speed = Lerp(SPEED_WALK, SPEED_JOG, (mag - 0.6f) * 2.5f);
         if (water) want_speed = fminf(want_speed, 1.5f);
     }
-    float accel = !v->grounded ? 7 : sprint ? 14 : want_speed > Vector3Length(p->vel) ? 22 : 30;
     Vector3 hv = { p->vel.x, 0, p->vel.z };
-    Vector3 wd = Vector3Length(wish) > 0.01f ? Vector3Normalize(wish) : (Vector3){0};
-    hv = approach(hv, Vector3Scale(wd, want_speed), accel * dt);
+    Vector3 wd = mag > 0.1f ? Vector3Normalize(wish) : (Vector3){0};
+    if (v->grounded && want_speed > 0) {
+        float along = Vector3DotProduct(hv, wd);
+        Vector3 side = Vector3Subtract(hv, Vector3Scale(wd, along));
+        side = approach(side, (Vector3){0}, 58 * dt);
+        float rate = along > want_speed || along < 0 ? 54 : sprint ? 30 : 37;
+        along += Clamp(want_speed - along, -rate * dt, rate * dt);
+        hv = Vector3Add(Vector3Scale(wd, along), side);
+    } else hv = approach(hv, Vector3Scale(wd, want_speed), (v->grounded ? 54 : 7) * dt);
     p->vel.x = hv.x; p->vel.z = hv.z;
     float hs = Vector3Length(hv);
 
     float want_yaw = p->yaw;
     if (p->aiming) want_yaw = cam_yaw;
     else if (mag > 0.1f) want_yaw = atan2f(wd.x, wd.z);
-    p->yaw = turn_to(p->yaw, want_yaw, p->aiming ? 16 : sprint ? 7 : 11, dt);
+    p->yaw = turn_to(p->yaw, want_yaw, p->aiming ? 18 : sprint ? 11 : 16, dt);
 
+    Vector3 start = p->pos;
     p->pos.x += hv.x * dt;
     p->pos.z += hv.z * dt;
-    p->pos.x = Clamp(p->pos.x, -WORLD_HALF + 2, WORLD_HALF - 2);
-    p->pos.z = Clamp(p->pos.z, -WORLD_HALF + 2, WORLD_HALF - 2);
-    world_push(&p->pos, 0.32f, 1.75f);
-    cars_push(&p->pos, 0.35f);
+    world_bound(&p->pos, &p->vel, 2);
+    hv.x = p->vel.x; hv.z = p->vel.z;
+    bool bumped = world_push(&p->pos, 0.32f, 1.75f);
+    bumped |= cars_push(&p->pos, 0.35f);
 
     if ((in->hit & BTN_JUMP) && v->grounded && !v->crouch && !water) {
         v->vy = JUMP_MS;
@@ -522,7 +532,8 @@ static void player_foot(const Input *in, float dt)
             else { v->grounded = false; v->vy = 0; v->air_s = 0.3f; }
         }
         if (gy > p->pos.y + 0.001f && gy - p->pos.y > reach) {   // a wall of ground: back out
-            p->pos.x -= hv.x * dt; p->pos.z -= hv.z * dt;
+            p->pos.x = start.x; p->pos.z = start.z;
+            bumped = true;
         }
     } else {
         float before = p->pos.y;
@@ -535,11 +546,17 @@ static void player_foot(const Input *in, float dt)
         }
         if (p->pos.y <= gy && v->vy <= 0) { p->pos.y = gy; land(p, v); }
     }
-    if (water && v->grounded && p->pos.y < -1) {
+    if (water && p->pos.y < -1) {
         v->drown_s += dt;
-        if (v->drown_s > 5) ped_damage(PLAYER, 1000, (Vector3){0}, -1, -1);
+        if (v->drown_s > 1.65f) ped_damage(PLAYER, 1000, (Vector3){0}, -1, -1);
     } else v->drown_s = fmaxf(0, v->drown_s - dt * 2);
 
+    if (bumped) {
+        hv.x = Clamp((p->pos.x - start.x) / dt, fminf(0, hv.x), fmaxf(0, hv.x));
+        hv.z = Clamp((p->pos.z - start.z) / dt, fminf(0, hv.z), fmaxf(0, hv.z));
+        p->vel.x = hv.x; p->vel.z = hv.z;
+        hs = Vector3Length(hv);
+    }
     v->speed = hs;
     v->land_s = fmaxf(0, v->land_s - dt);
     if (!v->grounded) {
@@ -567,11 +584,12 @@ static void player_car(const Input *in, float dt)
     c->brake = fmaxf(-in->my, 0);
     c->handbrake = (in->held & BTN_JUMP) != 0;
     c->horn = (in->held & BTN_HORN) != 0;
+    if (in->hit & BTN_HEADLIGHT) c->lights_mode = c->lights ? 2 : 1;
     p->aiming = false;
     v->speed = 0;
     anim_to(PLAYER, A_DRIVE, 0);
     v->rate = 0.35f;
-    if ((in->hit & BTN_ENTER) && v->sit > 0.5f) leave_car(PLAYER, false);
+    if (car_submerged(c) || ((in->hit & BTN_ENTER) && v->sit > 0.5f)) leave_car(PLAYER, false);
 }
 
 static void handle_rag(int i, float dt);
@@ -586,6 +604,7 @@ static void player_tick(const Input *in0, float dt)
 
     if (v->rag_on && p->state != PS_RAGDOLL && p->state != PS_DEAD) { v->rag_on = false; v->getup = -1; v->grounded = true; }
     if (p->health <= 0 && p->state != PS_DEAD) die(PLAYER, (Vector3){0}, -1);
+    if (p->state == PS_IN_CAR && p->car < 0) p->state = PS_IDLE;
     if (p->car >= 0 && (!cars[p->car].used || cars[p->car].health <= 0) && p->state == PS_IN_CAR) {
         int ci = p->car;
         if (cars[ci].used) { Vector3 up = { 0, 5, 0 }; leave_car(PLAYER, false); ped_damage(PLAYER, 40, up, -1, -1); }
@@ -607,6 +626,7 @@ static void player_tick(const Input *in0, float dt)
         v->state_s -= dt;
         p->vel = Vector3Scale(p->vel, expf(-2.5f * dt));
         p->pos = Vector3Add(p->pos, Vector3Scale(p->vel, dt));
+        world_bound(&p->pos, &p->vel, 2);
         world_push(&p->pos, 0.32f, 1.75f);
         p->pos.y = ground_y(p->pos.x, p->pos.z);
         v->speed = 0;
@@ -668,7 +688,9 @@ static void graph_move(int i, float dt, float speed, bool flee)
         if (n < 0) { if (i > 0) ped_remove(i); return; }
         p->next_node = n; p->node = -1;
         v->wait = false;
+        v->blocked_s = 0;
     }
+    if (flee) v->wait = false;
     if (v->wait) {
         if (walk_light_ok(walk[p->node].light)) v->wait = false;
         else {
@@ -688,7 +710,8 @@ static void graph_move(int i, float dt, float speed, bool flee)
         int here = p->next_node, nxt = pick_node(here, p->node, flee, v->src);
         p->node = here;
         p->next_node = nxt;
-        if (!flee) {
+        v->blocked_s = 0;
+        if (!flee && nxt >= 0) {
             if (crossing(here, nxt) && !walk_light_ok(walk[here].light)) v->wait = true;
             else if (rnd() % 100 < 5 && p->state == PS_WALK) {
                 p->state = PS_IDLE;
@@ -706,9 +729,14 @@ static void graph_move(int i, float dt, float speed, bool flee)
     p->pos.z += hv.z * dt;
     if (Vector3Length(hv) > 0.2f) p->yaw = turn_to(p->yaw, atan2f(hv.x, hv.z), flee ? 12 : 7, dt);
     foot_clamp(p, dt);
-    // wedged against something: hop to the next node
-    if (v->speed < 0.2f * speed) { v->state_s += dt; if (v->state_s > 3) { p->pos.x = np.x; p->pos.z = np.z; v->state_s = 0; } }
-    else if (!flee) v->state_s = 0;
+    // Backtrack on a blocked segment without moving through its obstacle.
+    v->blocked_s = v->speed < 0.2f * speed ? v->blocked_s + dt : 0;
+    if (v->blocked_s > 2.5f) {
+        p->next_node = p->node;
+        p->node = -1;
+        p->vel = (Vector3){0};
+        v->blocked_s = 0;
+    }
 }
 
 static void after_getup(int i)
@@ -750,7 +778,7 @@ static void idle_civ(int i, float dt)
     if (v->idle_kind == 1 && p->target >= 0 && peds[p->target].used && peds[p->target].state == PS_IDLE) {
         Vector3 d = Vector3Subtract(peds[p->target].pos, p->pos);
         p->yaw = turn_to(p->yaw, atan2f(d.x, d.z), 6, dt);
-        anim_to(i, A_TALK, frand(0, 1));
+        if (p->anim != A_TALK) anim_to(i, A_TALK, frand(0, 1));
     } else {
         if (v->idle_kind == 1) v->idle_kind = 0;
         anim_to(i, A_IDLE, 0);
@@ -809,6 +837,7 @@ static void npc_tick(int i, float dt)
             break;
         }
         seat_update(i, dt);
+        if (car_submerged(&cars[p->car])) { ped_exit_car(i, true); break; }
         if (cars[p->car].health <= 0) { ped_damage(i, 300, (Vector3){ 0, 6, 0 }, -1, -1); break; }
         if (p->kind == PED_CIV && p->panic > 0.6f && fabsf(car_speed(&cars[p->car])) < 5) {
             v->state_s += dt;
@@ -978,6 +1007,14 @@ static void player_init(void)
     v->rate = v->prev_rate = 1;
 }
 
+void ped_reset_player(Vector3 pos)
+{
+    Ped *p = &peds[PLAYER];
+    if (p->used && p->car >= 0 && cars[p->car].driver == PLAYER) cars[p->car].driver = -1;
+    p->pos = pos;
+    p->health = 100;
+    player_init();
+}
 
 
 static void near_misses(void)

@@ -43,14 +43,19 @@ enum {
 extern GLuint world_tex, sig_tex;
 extern Vector2 layer_cells[L_COUNT];
 void world_cull(Matrix vp, Vector3 center, float radius);
+bool world_sphere_visible(Vector3 center, float radius);
 void world_draw_part(int part);
 void world_frame(void);
+const Vector4 *render_lamps(int *count);
 int  world_lamps(Vector3 near, Vector4 *out, int max);
+void fx_lamp_glow(Vector3 p, Vector3 rgb, float radius, float intensity);
+void world_signal_glows(Vector3 eye);
 float world_coast(float x, float z);   // metres inland of the shoreline, negative at sea
 
 // render.c
 #define MAX_LIGHTS 24
 void light_add(Vector3 p, Vector3 rgb, float radius);  // call every frame while the light is wanted
+void light_beam(Vector3 p, Vector3 dir, Vector3 rgb, float radius);
 GLuint r_program(const char *vs, const char *fs);
 extern Matrix r_view, r_proj, r_vp;
 extern Vector3 r_cam_right, r_cam_up;

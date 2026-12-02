@@ -4,8 +4,11 @@
 #include "combat.h"
 #include "cops.h"
 #include "jobs.h"
+#include "ped.h"
+#include "save.h"
+#include <string.h>
 
-enum { SL_MISSION, SL_TARGET, SL_TARGET2, SL_SHOP, SL_RESPRAY, SL_EXPORT, SL_TAXI, SL_STASH = 15 };
+enum { SL_MISSION, SL_TARGET, SL_TARGET2, SL_SHOP, SL_RESPRAY, SL_EXPORT, SL_TAXI, SL_RESPRAY_NORTH, SL_RESPRAY_WEST, SL_STASH = 15 };
 
 static float dxz(Vector3 a, Vector3 b) { return hypotf(a.x - b.x, a.z - b.z); }
 
@@ -33,7 +36,7 @@ static Vector3 walk_at(float x, float z)
 
 Vector3 export_pos(void) { return lane_mid(-202, 406); }
 Vector3 walt_pos(void) { return walk_at(-328, -71); }
-static Vector3 respray_pos(void) { return lane_mid(145, -65); }
+static Vector3 spray_points[3];
 
 bool curb_spot(Vector3 near, Vector3 *spot, float *yaw)
 {
@@ -108,21 +111,31 @@ static void respray_tick(float dt)
 {
     spray_cd -= dt;
     int ci;
-    Vector3 g = respray_pos();
-    if (!driving(&ci) || dxz(cars[ci].pos, g) > 6 || spray_cd > 0) return;
+    static int serviced_car = -1;
+    int site = -1;
+    if (driving(&ci)) {
+        for (int i = 0; i < 3; i++)
+            if (dxz(cars[ci].pos, spray_points[i]) < 7) { site = i; break; }
+    }
+    if (site < 0) { serviced_car = -1; return; }
+    if (serviced_car == ci || spray_cd > 0 || fabsf(car_speed(&cars[ci])) > 2.0f) return;
     spray_cd = 4;
     char m[56];
-    if (heat == 0) { spray_cd = 12; hud_msg("Paint is fine. Come back wanted.", 3); return; }
     CopView cv[40];
     int nc = cops_view(cv, 40);
     for (int i = 0; i < nc; i++) if (dxz(cv[i].pos, cars[ci].pos) < 25) { hud_msg("Cops are right behind you. Not here.", 3); return; }
-    int fee = 100 + 100 * heat;
+    const int fee = 55;
     if (cash < fee) { snprintf(m, sizeof m, "Respray is $%d. You have $%d.", fee, cash); hud_msg(m, 3); return; }
     cash -= fee;
     static const Color paints[] = { { 40, 70, 150, 255 }, { 190, 190, 195, 255 }, { 30, 30, 34, 255 }, { 200, 150, 40, 255 },
                                     { 60, 120, 80, 255 }, { 150, 40, 50, 255 } };
-    cars[ci].paint = paints[rnd() % 6];
-    snprintf(m, sizeof m, "New paint, $%d. Nobody saw anything.", fee);
+    Color old = cars[ci].paint;
+    unsigned idx = rnd() % (sizeof paints / sizeof *paints);
+    if (old.r == paints[idx].r && old.g == paints[idx].g && old.b == paints[idx].b)
+        idx = (idx + 1) % (sizeof paints / sizeof *paints);
+    cars[ci].paint = paints[idx];
+    serviced_car = ci;
+    snprintf(m, sizeof m, "Resprayed for $%d.", fee);
     hud_msg(m, 3.5f);
     sfx(S_CASH, cars[ci].pos, 0.7f, 1);
     heat_clear();
@@ -131,7 +144,135 @@ static void respray_tick(float dt)
 // ---- car export
 
 static const int export_pay[CAR_MODELS] = { 400, 300, 330, 450, 550, 700, 420, 800, 0, 0 };
-static const char *const model_name[CAR_MODELS] = { "SEDAN", "COMPACT", "HATCH", "MINIVAN", "PICKUP", "SUV", "WAGON", "OFFROAD", "", "" };
+static const char *const model_name[CAR_MODELS] = { "SEDAN", "COMPACT", "HATCH", "MINIVAN", "PICKUP", "SUV", "WAGON", "OFFROAD", "POLICE", "TAXI" };
+
+static uint32_t garage_data[6], garage_seed;
+static const char *garage_path;
+static bool at_garage, garage_menu, garage_list;
+static int garage_row;
+
+void garage_init(const char *path, uint32_t seed)
+{
+    garage_path = path;
+    garage_seed = seed;
+    marker_set(14, garage_pos, MK_GARAGE);
+}
+
+void garage_restore(const uint32_t data[6]) { memcpy(garage_data, data, sizeof garage_data); }
+void garage_snapshot(uint32_t data[6]) { memcpy(data, garage_data, sizeof garage_data); }
+
+bool garage_open(void) { return garage_menu; }
+
+int garage_view(int *row, bool *listing, Color paints[2], char entries[2][32])
+{
+    if (!at_garage || mode != MODE_PLAY) return 0;
+    if (!garage_menu) return 1;
+    *row = garage_row;
+    *listing = garage_list;
+    for (int i = 0; i < 2; i++) {
+        uint32_t *slot = garage_data + i * 3;
+        uint32_t color = slot[1];
+        paints[i] = (Color){color >> 16, color >> 8, color, 255};
+        float health;
+        memcpy(&health, slot + 2, sizeof health);
+        if (slot[0]) snprintf(entries[i], 32, "%s  %d%%", model_name[slot[0] - 1], (int)ceilf(health * .1f));
+        else snprintf(entries[i], 32, "Empty");
+    }
+    return 2;
+}
+
+static bool garage_commit(const uint32_t data[6])
+{
+    if (!garage_write(garage_path, garage_seed, data)) {
+        hud_msg("Garage storage unavailable", 3);
+        return false;
+    }
+    memcpy(garage_data, data, sizeof garage_data);
+    return true;
+}
+
+static void garage_store(int ci)
+{
+    int i = !garage_data[0] ? 0 : !garage_data[3] ? 3 : -1;
+    if (i < 0) { hud_msg("Garage full", 3); return; }
+    if (ci < 0 || mission_owns_car(ci) || car_submerged(&cars[ci]) || cars[ci].health <= 0) {
+        hud_msg("Park an eligible vehicle here", 3);
+        return;
+    }
+    const Car *c = &cars[ci];
+    Vector3 safe = garage_pos;
+    bool clear = !world_push(&safe, 0.32f, 1.75f);
+    uint32_t next[6];
+    memcpy(next, garage_data, sizeof next);
+    next[i] = c->model + 1;
+    next[i+1] = (uint32_t)c->lights_mode << 24 | (uint32_t)c->paint.r << 16 |
+                (uint32_t)c->paint.g << 8 | c->paint.b;
+    memcpy(next + i + 2, &c->health, sizeof c->health);
+    if (!garage_commit(next)) return;
+    ped_exit_car(PLAYER, false);
+    car_remove(ci);
+    if (clear && !cars_push(&safe, 0.35f)) peds[PLAYER].pos = safe;
+    hud_msg("Vehicle stored", 3);
+}
+
+static void garage_take(int row, int occupied)
+{
+    int i = row * 3;
+    if (!garage_data[i]) { hud_msg("Slot is empty", 3); return; }
+    int model = (int)garage_data[i] - 1;
+    if (occupied >= 0 && mission_owns_car(occupied)) { hud_msg("Leave the mission vehicle first", 3); return; }
+    Vector3 at;
+    float yaw;
+    if (!curb_spot(garage_pos, &at, &yaw)) { hud_msg("Garage exit is blocked", 3); return; }
+    Vector3 forward = {sinf(yaw), 0, cosf(yaw)};
+    int id = -1;
+    for (int k = 0; k < 5; k++) {
+        int step = k % 2 ? (k+1)/2 : -k/2;
+        Vector3 p = Vector3Add(at, Vector3Scale(forward, step * 5));
+        if (fabsf(ground_y(p.x,p.z) - ground_y(at.x,at.z)) > 0.10f || !car_parking_clear(p, yaw, model)) continue;
+        id = car_spawn(model, p, yaw, AI_PARKED);
+        if (id >= 0) break;
+    }
+    if (id < 0) { hud_msg("Garage exit is blocked", 3); return; }
+    Car *c = &cars[id];
+    uint32_t color = garage_data[i+1];
+    c->paint = (Color){color >> 16, color >> 8, color, 255};
+    c->lights_mode = color >> 24;
+    memcpy(&c->health, garage_data + i + 2, sizeof c->health);
+    uint32_t next[6];
+    memcpy(next, garage_data, sizeof next);
+    next[i] = next[i+1] = next[i+2] = 0;
+    if (!garage_commit(next)) { car_remove(id); return; }
+    if (occupied >= 0) {
+        ped_exit_car(PLAYER, false);
+        car_remove(occupied);
+    }
+    hud_msg("Vehicle ready outside", 3);
+}
+
+bool garage_tick(const Input *in)
+{
+    int ci = -1;
+    driving(&ci);
+    Vector3 p = ci >= 0 ? cars[ci].pos : peds[PLAYER].pos;
+    at_garage = mode == MODE_PLAY && dxz(p, garage_pos) < 7.5f &&
+                (ci < 0 || Vector3LengthSqr(cars[ci].vel) < 1.0f);
+    if (!at_garage) { garage_menu = false; return false; }
+    if (in->hit & BTN_GARAGE) {
+        garage_menu = !garage_menu;
+        garage_list = false;
+        garage_row = 0;
+        return true;
+    }
+    if (!garage_menu) return false;
+    if (in->hit & (BTN_NEXT | BTN_PREV)) garage_row ^= 1;
+    if (in->hit & BTN_ENTER) {
+        if (garage_list) { garage_take(garage_row, ci); garage_menu = false; }
+        else if (garage_row == 0) { garage_store(ci); garage_menu = false; }
+        else { garage_list = true; garage_row = 0; }
+    }
+    return true;
+}
 static int want[3] = { -1, -1, -1 };
 static int sold_car = -1;
 static float near_msg_cd;
@@ -158,6 +299,7 @@ static bool in_want(int model)
 
 static void export_tick(float dt)
 {
+    static float until, check;
     if (want[0] < 0) new_list();
     near_msg_cd -= dt;
     Vector3 g = export_pos();
@@ -167,6 +309,17 @@ static void export_tick(float dt)
     }
     int ci;
     if (!driving(&ci) || sold_car >= 0 || dxz(cars[ci].pos, g) > 7) return;
+    if (game_s >= check) {
+        check = game_s + 1;
+        int wait = export_cooldown(garage_path, false);
+        if (garage_path) until = game_s + wait;
+    }
+    if (until > game_s) {
+        char message[32];
+        snprintf(message, sizeof message, "Docks reopen in %d S", (int)ceilf(until - game_s));
+        hud_objective(message);
+        return;
+    }
     if (near_msg_cd <= 0) {
         near_msg_cd = 6;
         char m[56];
@@ -174,6 +327,8 @@ static void export_tick(float dt)
         hud_msg(m, 4);
     }
     if (mission_owns_car(ci) || !in_want(cars[ci].model) || fabsf(car_speed(&cars[ci])) > 2.5f) return;
+    if (garage_path && export_cooldown(garage_path, true) < 0) { hud_msg("Cannot record sale", 3); return; }
+    until = game_s + 45;
     int pay = (int)(export_pay[cars[ci].model] * (0.35f + 0.65f * Clamp(cars[ci].health / 1000, 0, 1)));
     char m[56];
     cash += pay;
@@ -386,6 +541,34 @@ static void stash_tick(void)
     }
 }
 
+uint32_t stash_mask(void)
+{
+    uint32_t mask = 0;
+    for (int i = 0; i < nstash; i++) if (stash[i].got) mask |= 1u << i;
+    return mask;
+}
+
+void stash_restore(uint32_t mask)
+{
+    stash_found = 0;
+    for (int i = 0; i < nstash; i++) {
+        stash[i].got = (mask >> i) & 1u;
+        stash_found += stash[i].got;
+    }
+}
+
+void jobs_reset(void)
+{
+    garage_menu = at_garage = false;
+    fare_reset();
+    fare_cd = 3;
+    sold_car = -1;
+    spray_cd = near_msg_cd = 0;
+    shop_open = false;
+    want[0] = want[1] = want[2] = -1;
+    stash_restore(0);
+}
+
 // ---- the lot
 
 void jobs_tick(const Input *in, float dt)
@@ -395,7 +578,15 @@ void jobs_tick(const Input *in, float dt)
     if (!ready) {
         ready = true;
         shop_init();
-        marker_set(SL_RESPRAY, respray_pos(), MK_RESPRAY);
+        static const Vector3 districts[] = {{145, 0, -65}, {-355, 0, -340}, {266, 0, 322}};
+        for (int i = 0; i < 3; i++) {
+            Vector3 door = world_service_site(districts[i]);
+            float yaw;
+            if (!curb_spot(door, &spray_points[i], &yaw)) spray_points[i] = lane_mid(districts[i].x, districts[i].z);
+        }
+        marker_set(SL_RESPRAY, spray_points[0], MK_RESPRAY);
+        marker_set(SL_RESPRAY_NORTH, spray_points[1], MK_RESPRAY);
+        marker_set(SL_RESPRAY_WEST, spray_points[2], MK_RESPRAY);
         marker_set(SL_EXPORT, export_pos(), MK_EXPORT);
         stash_init();
     }
@@ -403,8 +594,8 @@ void jobs_tick(const Input *in, float dt)
     if (mode != MODE_PLAY) { shop_open = false; return; }
     shop_tick(in);
     respray_tick(dt);
-    export_tick(dt);
     export_hint();
+    export_tick(dt);
     fare_tick(dt);
     stash_tick();
 }
