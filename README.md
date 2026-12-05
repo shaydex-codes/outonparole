@@ -18,5 +18,5 @@ R reload, Q/E weapons, C crouch, H horn, M map, V camera, tab radio, esc pause. 
 
 - Characters, animations, guns: Quaternius (CC0)
 - Cars: [Generic passenger car pack](https://sketchfab.com/3d-models/20f9af9b8a404d5cb022ac6fe87f21f5) by comrade1280, CC BY 4.0, simplified and repainted
-- Police helicopter: kazuma, Poly Pizza (CC0)
+- Police [helicopter: kazuma, Poly Pizza](https://poly.pizza/m/EQJ2MECUbx) (CC0)
 - Sounds: Kenney and OpenGameArt (Tabasco / Vincent Sevedge, kurt, rubberduck, StarNinjas, Joth, TinyWorlds, Till Behrend, Nocturnal_Vanguard, WuxiaScrub), CC0. Engines, sirens and ambience are synthesized in `src/audio.c`.
